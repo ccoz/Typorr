@@ -10,6 +10,7 @@ mod ui;
 mod workspace;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
@@ -39,6 +40,10 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(640.0), px(440.0))),
                 titlebar: Some(TitleBar::title_bar_options()),
+                // Throttle unfocused / low-power windows to preserve low CPU/GPU usage
+                // while allowing full 60/90/120/144/Native Hz when active.
+                inactive_frame_interval: Some(Duration::from_millis(33)),
+                low_power_frame_interval: Some(Duration::from_millis(16)),
                 ..TitleBar::window_options()
             };
 

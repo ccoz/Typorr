@@ -7,7 +7,7 @@ use gpui_kit::{Context, FontWeight, Window, div, img, prelude::*, px, svg};
 
 use crate::assets::Icon;
 use crate::i18n::t;
-use crate::prefs::{FontPreset, Language, Preferences, ReturnBehavior};
+use crate::prefs::{FontPreset, Language, Preferences, RefreshRate, ReturnBehavior};
 use crate::theme::{Appearance, Palette, with_alpha};
 use crate::ui::chrome::{TITLEBAR_HEIGHT, drag_spacer, platform_window_controls};
 use crate::ui::hairline_h;
@@ -120,7 +120,7 @@ impl TyporrApp {
         left_nav = left_nav.child(nav_list);
 
         let body_content = match sec {
-            PrefsSection::Appearance => self.render_prefs_appearance(cx).into_any_element(),
+            PrefsSection::Appearance => self.render_prefs_appearance(window, cx).into_any_element(),
             PrefsSection::General => self.render_prefs_general(cx).into_any_element(),
             PrefsSection::Shortcuts => self.render_prefs_shortcuts(cx).into_any_element(),
             PrefsSection::About => self.render_prefs_about(cx).into_any_element(),
@@ -163,7 +163,7 @@ impl TyporrApp {
             )
     }
 
-    fn render_prefs_appearance(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_prefs_appearance(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let lang = self.prefs.language;
 
@@ -247,6 +247,24 @@ impl TyporrApp {
         };
 
         let f = self.prefs.font_size;
+        let fps_idx = self.prefs.refresh_rate.index();
+        let display_hz = window
+            .refresh_interval(cx)
+            .and_then(RefreshRate::display_hz);
+        let fps_hint = match (lang, display_hz) {
+            (Language::Zh, Some(hz)) => format!(
+                "当前显示器：{hz} Hz · 默认 60 FPS 兼顾省电，高刷屏可切换 90 / 120 / 144 或原生挡位。"
+            ),
+            (Language::En, Some(hz)) => format!(
+                "Display: {hz} Hz · Default 60 FPS balances efficiency; choose 90 / 120 / 144 or Native on high-refresh displays."
+            ),
+            (Language::Zh, None) => {
+                "默认 60 FPS 兼顾流畅与低占用；高刷新率显示器可切换至 90 / 120 / 144 或原生挡位。".to_string()
+            }
+            (Language::En, None) => {
+                "Default 60 FPS balances smoothness and low usage; choose 90 / 120 / 144 or Native on high-refresh displays.".to_string()
+            }
+        };
 
         div()
             .flex()
@@ -266,6 +284,37 @@ impl TyporrApp {
                     .gap(px(12.0))
                     .child(section_title(t(lang, "主题", "Theme"), p))
                     .child(gallery),
+            )
+            .child(hairline_h(p.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(section_title(t(lang, "显示与性能", "Display & Performance"), p))
+                    .child(
+                        setting_row(t(lang, "刷新率 (FPS)", "Frame Rate (FPS)"), p).child(
+                            TabBar::new("pref-fps-tabs")
+                                .segmented()
+                                .xsmall()
+                                .selected_index(fps_idx)
+                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                    this.prefs.refresh_rate = RefreshRate::from_index(*idx);
+                                    this.apply_prefs_change(Some(window), cx);
+                                }))
+                                .child(Tab::new().label("60"))
+                                .child(Tab::new().label("90"))
+                                .child(Tab::new().label("120"))
+                                .child(Tab::new().label("144"))
+                                .child(Tab::new().label(t(lang, "原生", "Native"))),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.muted_foreground)
+                            .child(fps_hint),
+                    ),
             )
             .child(hairline_h(p.border))
             .child(

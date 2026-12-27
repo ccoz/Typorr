@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::input::EditorScrollbarContext;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -12,9 +12,10 @@ use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontStyle,
     FontWeight, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, ScrollHandle, SharedString, SharedUri,
-    StrikethroughStyle, StyledText, Subscription, Task, TextLayout, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, img, point, prelude::*, px, relative, size, svg,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, SharedUri, StrikethroughStyle, StyledText, Subscription, Task, TextLayout,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, img, point, prelude::*,
+    px, relative, size, svg,
 };
 
 use crate::assets::Icon;
@@ -155,11 +156,37 @@ pub enum EditorEvent {
 struct HitRegion {
     layout: TextLayout,
     /// For each displayed byte index `0..=display_len`, the corresponding buffer byte offset.
-    display_to_buf: Vec<usize>,
+    /// Stored in `Rc<[usize]>` so painting & cache hits never clone or reallocate the vector.
+    display_to_buf: Rc<[usize]>,
     /// Buffer range covered by this visual line/block.
     buf_range: Range<usize>,
     /// Painted window bounds of this visual line/block (used for accurate scroll sync & outline jump).
     bounds: Bounds<Pixels>,
+}
+
+/// High-refresh-rate smooth wheel scroll accumulator for discrete mouse wheel scrolling.
+#[derive(Default)]
+struct SmoothScrollState {
+    active: bool,
+    target_y: f32,
+    last_step: Option<Instant>,
+}
+
+/// Framerate-independent critically-damped exponential decay step for smooth wheel scrolling.
+/// Returns `(next_y, finished)`.
+fn smooth_scroll_step(current_y: f32, target_y: f32, dt_secs: f32) -> (f32, bool) {
+    let diff = target_y - current_y;
+    if diff.abs() <= 0.35 {
+        return (target_y, true);
+    }
+    let dt = dt_secs.clamp(0.001, 0.05);
+    let alpha = 1.0 - (-18.0_f32 * dt).exp();
+    let next_y = current_y + diff * alpha;
+    if (target_y - next_y).abs() <= 0.35 {
+        (target_y, true)
+    } else {
+        (next_y, false)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,7 +212,7 @@ struct RenderCache {
     /// Cached syntax highlighting spans per CodeBlock `block_idx` (recomputed only when text changes).
     code_highlights: HashMap<usize, Vec<HighlightSpan>>,
     /// Cached inactive line `(display, runs, display_to_buf)` keyed by `(start, end, style_tag)`.
-    lines: HashMap<(usize, usize, u8), (SharedString, Vec<TextRun>, Vec<usize>)>,
+    lines: HashMap<(usize, usize, u8), (SharedString, Vec<TextRun>, Rc<[usize]>)>,
     /// Cached rendered GFM table cells keyed by `(block_idx, is_header, row_idx, col_idx)`.
     table_cells: HashMap<(usize, bool, usize, usize), (SharedString, Vec<TextRun>)>,
 }
@@ -214,11 +241,8 @@ fn resolve_default_scroll_y(
     if reg.regions.is_empty() {
         return None;
     }
-    let target_region = reg
-        .regions
-        .iter()
-        .find(|r| r.buf_range.end >= byte_offset)
-        .or_else(|| reg.regions.last())?;
+    let idx = reg.regions.partition_point(|r| r.buf_range.end < byte_offset);
+    let target_region = reg.regions.get(idx).or_else(|| reg.regions.last())?;
 
     let screen_y = if byte_offset <= target_region.buf_range.start
         || target_region.display_to_buf.is_empty()
@@ -260,12 +284,13 @@ struct LayoutRegistry {
     viewport_bounds: Option<Bounds<Pixels>>,
 }
 
-/// Custom element wrapping `StyledText` that registers its `TextLayout` for hit-testing
-/// and paints the crisp caret and selection/IME underline directly over wrapped text.
+/// Custom element wrapping `StyledText` that registers its `TextLayout` for hit-testing,
+/// culls off-screen glyph submission for sustained 120/144+ Hz scrolling, and paints the
+/// crisp caret directly over wrapped text.
 struct EditableLineElement {
     styled: StyledText,
     layout: TextLayout,
-    display_to_buf: Vec<usize>,
+    display_to_buf: Rc<[usize]>,
     buf_range: Range<usize>,
     cursor_display_idx: Option<usize>,
     caret_color: Hsla,
@@ -277,7 +302,7 @@ impl EditableLineElement {
     fn new(
         display_text: SharedString,
         runs: Vec<TextRun>,
-        display_to_buf: Vec<usize>,
+        display_to_buf: impl Into<Rc<[usize]>>,
         buf_range: Range<usize>,
         cursor_display_idx: Option<usize>,
         caret_color: Hsla,
@@ -289,7 +314,7 @@ impl EditableLineElement {
         Self {
             styled,
             layout,
-            display_to_buf,
+            display_to_buf: display_to_buf.into(),
             buf_range,
             cursor_display_idx,
             caret_color,
@@ -343,12 +368,28 @@ impl Element for EditableLineElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.styled.paint(id, inspector_id, bounds, request_layout, prepaint, window, cx);
+        // Viewport culling: skip expensive glyph & run quad submission for lines strictly
+        // outside the visible scroll viewport (with a 180px overscan margin for fast 144Hz
+        // scrolling), while still recording the zero-copy `HitRegion` for outline/scroll sync.
+        let should_paint = self.cursor_display_idx.is_some()
+            || match self.registry.borrow().viewport_bounds {
+                Some(vp) if vp.size.height > px(0.0) => {
+                    let overscan = px(180.0);
+                    bounds.bottom() >= vp.top() - overscan
+                        && bounds.top() <= vp.bottom() + overscan
+                }
+                _ => true,
+            };
+
+        if should_paint {
+            self.styled
+                .paint(id, inspector_id, bounds, request_layout, prepaint, window, cx);
+        }
 
         let mut reg = self.registry.borrow_mut();
         reg.regions.push(HitRegion {
             layout: self.layout.clone(),
-            display_to_buf: self.display_to_buf.clone(),
+            display_to_buf: Rc::clone(&self.display_to_buf),
             buf_range: self.buf_range.clone(),
             bounds,
         });
@@ -373,6 +414,7 @@ impl Element for EditableLineElement {
 struct EditorInputBridge {
     editor: Entity<MarkdownEditor>,
     registry: Rc<RefCell<LayoutRegistry>>,
+    scroll_handle: ScrollHandle,
 }
 
 impl Element for EditorInputBridge {
@@ -411,7 +453,12 @@ impl Element for EditorInputBridge {
         _window: &mut Window,
         _cx: &mut App,
     ) {
-        self.registry.borrow_mut().viewport_bounds = Some(bounds);
+        let vp = self.scroll_handle.bounds();
+        self.registry.borrow_mut().viewport_bounds = if vp.size.height > px(0.0) {
+            Some(vp)
+        } else {
+            Some(bounds)
+        };
     }
 
     fn paint(
@@ -443,6 +490,7 @@ impl Element for EditorInputBridge {
 /// centered Markdown source text column.
 struct SourceRightScrollbar {
     ctx_slot: Rc<RefCell<Option<EditorScrollbarContext>>>,
+    max_fps: usize,
 }
 
 impl Element for SourceRightScrollbar {
@@ -487,6 +535,7 @@ impl Element for SourceRightScrollbar {
         let mut sb = Scrollbar::vertical(&scroll_ctx)
             .viewport_bounds(bounds)
             .scroll_size(content_size)
+            .max_fps(self.max_fps)
             .into_any_element();
         sb.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
         Some(sb)
@@ -710,6 +759,7 @@ pub struct MarkdownEditor {
     copied_code_block: Option<usize>,
     registry: Rc<RefCell<LayoutRegistry>>,
     render_cache: RenderCache,
+    smooth_scroll: SmoothScrollState,
     source_scroll: Rc<RefCell<Option<EditorScrollbarContext>>>,
     pending_default_scroll: Rc<RefCell<Option<PendingScroll>>>,
     pending_source_scroll: Rc<RefCell<Option<PendingScroll>>>,
@@ -783,6 +833,7 @@ impl MarkdownEditor {
             copied_code_block: None,
             registry: Rc::new(RefCell::new(LayoutRegistry::default())),
             render_cache: RenderCache::default(),
+            smooth_scroll: SmoothScrollState::default(),
             source_scroll,
             pending_default_scroll: Rc::new(RefCell::new(None)),
             pending_source_scroll: Rc::new(RefCell::new(None)),
@@ -814,7 +865,8 @@ impl MarkdownEditor {
         let viewport = self.scroll_handle.bounds();
         let top_y = viewport.origin.y + px(28.0);
 
-        if let Some(region) = reg.regions.iter().find(|r| r.bounds.bottom() >= top_y) {
+        let idx = reg.regions.partition_point(|r| r.bounds.bottom() < top_y);
+        if let Some(region) = reg.regions.get(idx) {
             if region.bounds.origin.y >= top_y {
                 return (region.buf_range.start, 0.0);
             }
@@ -862,6 +914,7 @@ impl MarkdownEditor {
     }
 
     pub fn set_mode(&mut self, mode: EditorViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_smooth_scroll();
         if mode == EditorViewMode::Source && self.mode != EditorViewMode::Source {
             // Capture current Default Mode viewing position BEFORE switching to Source Mode.
             let (anchor_offset, sub_px) = self.capture_default_anchor();
@@ -944,9 +997,101 @@ impl MarkdownEditor {
         cx.notify();
     }
 
+    fn cancel_smooth_scroll(&mut self) {
+        self.smooth_scroll.active = false;
+        self.smooth_scroll.last_step = None;
+    }
+
+    fn on_default_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Precision trackpad / touch gestures deliver smooth pixel deltas natively;
+        // let GPUI's scroll container apply them directly with zero added latency.
+        if matches!(event.delta, ScrollDelta::Pixels(_)) {
+            self.cancel_smooth_scroll();
+            return;
+        }
+
+        let line_h = (self.prefs.font_size * self.prefs.line_height).round();
+        let delta_y = f32::from(event.delta.pixel_delta(px(line_h)).y);
+        if delta_y.abs() < 0.01 {
+            return;
+        }
+
+        let current_y = f32::from(self.scroll_handle.offset().y);
+        let max_scroll = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+        if max_scroll <= 0.5 {
+            self.cancel_smooth_scroll();
+            return;
+        }
+
+        if !self.smooth_scroll.active {
+            self.smooth_scroll.target_y = current_y;
+        }
+        self.smooth_scroll.target_y = (self.smooth_scroll.target_y + delta_y).clamp(-max_scroll, 0.0);
+        cx.stop_propagation();
+
+        if !self.smooth_scroll.active {
+            self.smooth_scroll.active = true;
+            self.smooth_scroll.last_step = Some(Instant::now());
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+    }
+
+    fn schedule_smooth_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, window, cx| {
+            this.tick_smooth_scroll(window, cx);
+        });
+    }
+
+    fn tick_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.smooth_scroll.active || self.mode != EditorViewMode::Default {
+            self.cancel_smooth_scroll();
+            return;
+        }
+
+        let now = Instant::now();
+        let min_interval = self
+            .prefs
+            .refresh_rate
+            .frame_interval(window.refresh_interval(cx));
+        let elapsed = self
+            .smooth_scroll
+            .last_step
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(min_interval);
+
+        // Respect the user's chosen FPS tier (60 / 90 / 120 / 144 / Native) with a tiny
+        // sub-millisecond tolerance so VSync jitter never halves the effective refresh rate.
+        if elapsed + Duration::from_micros(600) < min_interval {
+            self.schedule_smooth_scroll_frame(window, cx);
+            return;
+        }
+
+        let current_y = f32::from(self.scroll_handle.offset().y);
+        let max_scroll = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+        let target_y = self.smooth_scroll.target_y.clamp(-max_scroll, 0.0);
+        self.smooth_scroll.target_y = target_y;
+
+        let (next_y, finished) = smooth_scroll_step(current_y, target_y, elapsed.as_secs_f32());
+        self.scroll_handle.set_offset(point(px(0.0), px(next_y)));
+        self.smooth_scroll.last_step = Some(now);
+        window.refresh();
+
+        if finished {
+            self.cancel_smooth_scroll();
+        } else {
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+    }
+
     /// Navigate and scroll smoothly & instantaneously to `offset` in BOTH Default Mode and
     /// Source Mode (used by Outline heading clicks and `[TOC]` links).
     pub fn scroll_to_offset(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_smooth_scroll();
         let clamped = offset.min(self.buffer.len());
         self.buffer.set_cursor(clamped);
 
@@ -1072,16 +1217,24 @@ impl MarkdownEditor {
 
     fn restart_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
+        if self.mode != EditorViewMode::Default {
+            self._blink_task = Task::ready(());
+            return;
+        }
         self._blink_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
                     .await;
                 let res = this.update(cx, |editor, cx| {
+                    if editor.mode != EditorViewMode::Default {
+                        return false;
+                    }
                     editor.cursor_visible = !editor.cursor_visible;
                     cx.notify();
+                    true
                 });
-                if res.is_err() {
+                if !matches!(res, Ok(true)) {
                     break;
                 }
             }
@@ -1122,6 +1275,7 @@ impl MarkdownEditor {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_smooth_scroll();
         self.focus_handle.focus(window, cx);
         self.is_selecting = true;
         let offset = self.hit_test(event.position);
@@ -1138,9 +1292,11 @@ impl MarkdownEditor {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             let offset = self.hit_test(event.position);
-            self.buffer.select_to(offset);
-            cx.emit(EditorEvent::CursorMoved);
-            cx.notify();
+            if offset != self.buffer.cursor() {
+                self.buffer.select_to(offset);
+                cx.emit(EditorEvent::CursorMoved);
+                cx.notify();
+            }
         }
     }
 
@@ -1945,12 +2101,12 @@ fn append_virtual(display: &mut String, map: &mut Vec<usize>, seg: &str, buf_anc
 }
 
 fn buf_to_display(display_to_buf: &[usize], buf_offset: usize) -> usize {
-    for (i, &b) in display_to_buf.iter().enumerate() {
-        if b >= buf_offset {
-            return i;
-        }
+    if display_to_buf.is_empty() {
+        return 0;
     }
-    display_to_buf.len().saturating_sub(1)
+    display_to_buf
+        .partition_point(|&b| b < buf_offset)
+        .min(display_to_buf.len() - 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2372,6 +2528,34 @@ mod tests {
         assert!(saw_bold_text);
         assert!(saw_bold_code);
     }
+
+    #[test]
+    fn smooth_scroll_step_converges_cleanly_at_high_fps() {
+        let mut y = 0.0_f32;
+        let target = -360.0_f32;
+        let dt_144 = 1.0_f32 / 144.0_f32;
+        let mut finished = false;
+        for _ in 0..120 {
+            let (next_y, done) = smooth_scroll_step(y, target, dt_144);
+            assert!(next_y <= y && next_y >= target);
+            y = next_y;
+            if done {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished);
+        assert_eq!(y, target);
+    }
+
+    #[test]
+    fn buf_to_display_binary_search_matches_boundaries() {
+        let map = [10usize, 11, 12, 12, 15, 20];
+        assert_eq!(buf_to_display(&map, 5), 0);
+        assert_eq!(buf_to_display(&map, 12), 2);
+        assert_eq!(buf_to_display(&map, 13), 4);
+        assert_eq!(buf_to_display(&map, 99), 5);
+    }
 }
 
 impl Render for MarkdownEditor {
@@ -2416,6 +2600,11 @@ impl Render for MarkdownEditor {
         let cursor = self.buffer.cursor();
         let selection = self.buffer.selection();
         let marked = self.buffer.marked_range();
+
+        let scrollbar_fps = self
+            .prefs
+            .refresh_rate
+            .scrollbar_fps(window.refresh_interval(cx));
 
         if self.mode == EditorViewMode::Source {
             // Source Mode powered by GPUI Kit 1.1's native Rope + Tree-sitter `Editor`.
@@ -2462,6 +2651,7 @@ impl Render for MarkdownEditor {
                 )
                 .child(SourceRightScrollbar {
                     ctx_slot: self.source_scroll.clone(),
+                    max_fps: scrollbar_fps,
                 })
                 .child(SourceScrollSyncElement {
                     source_editor: self.source_editor.clone(),
@@ -2486,6 +2676,7 @@ impl Render for MarkdownEditor {
         let can_cache_static_line = selection.is_empty() && self.find_matches.is_empty() && marked.is_none();
 
         let mut content = div()
+            .id("markdown-editor-content")
             .w_full()
             .flex()
             .flex_col()
@@ -2493,9 +2684,11 @@ impl Render for MarkdownEditor {
             .pr(px(inset_x))
             .pt(px(pad_top))
             .pb(px(pad_bottom))
+            .on_scroll(cx.listener(Self::on_default_scroll))
             .child(EditorInputBridge {
                 editor: cx.entity(),
                 registry: self.registry.clone(),
+                scroll_handle: self.scroll_handle.clone(),
             });
 
         {
@@ -2639,12 +2832,11 @@ impl Render for MarkdownEditor {
                                         allow_expand,
                                         0,
                                     );
-                                    (d, r, m)
-                                })
-                                .clone();
-                            (d, r, m, None)
+                                    (d, r, Rc::from(m))
+                                });
+                            (d.clone(), r.clone(), Rc::clone(m), None)
                         } else {
-                            build_inline_line(
+                            let (d, r, m, c) = build_inline_line(
                                 text,
                                 target_range.clone(),
                                 cursor,
@@ -2659,7 +2851,8 @@ impl Render for MarkdownEditor {
                                 p,
                                 allow_expand,
                                 prefix_len,
-                            )
+                            );
+                            (d, r, Rc::from(m), c)
                         };
 
                         content = content.child(
@@ -2711,12 +2904,11 @@ impl Render for MarkdownEditor {
                                         allow_expand,
                                         0,
                                     );
-                                    (d, r, m)
-                                })
-                                .clone();
-                            (d, r, m, None)
+                                    (d, r, Rc::from(m))
+                                });
+                            (d.clone(), r.clone(), Rc::clone(m), None)
                         } else {
-                            build_inline_line(
+                            let (d, r, m, c) = build_inline_line(
                                 text,
                                 block.range.clone(),
                                 cursor,
@@ -2731,7 +2923,8 @@ impl Render for MarkdownEditor {
                                 p,
                                 allow_expand,
                                 0,
-                            )
+                            );
+                            (d, r, Rc::from(m), c)
                         };
                         content = content.child(
                             div()
@@ -2800,12 +2993,11 @@ impl Render for MarkdownEditor {
                                             allow_expand,
                                             0,
                                         );
-                                        (d, r, m)
-                                    })
-                                    .clone();
-                                (d, r, m, None)
+                                        (d, r, Rc::from(m))
+                                    });
+                                (d.clone(), r.clone(), Rc::clone(m), None)
                             } else {
-                                build_inline_line(
+                                let (d, r, m, c) = build_inline_line(
                                     text,
                                     cr.clone(),
                                     cursor,
@@ -2820,7 +3012,8 @@ impl Render for MarkdownEditor {
                                     p,
                                     allow_expand,
                                     0,
-                                )
+                                );
+                                (d, r, Rc::from(m), c)
                             };
                             q_box = q_box.child(
                                 div()
@@ -2889,12 +3082,11 @@ impl Render for MarkdownEditor {
                                         allow_expand,
                                         0,
                                     );
-                                    (d, r, m)
-                                })
-                                .clone();
-                            (d, r, m, None)
+                                    (d, r, Rc::from(m))
+                                });
+                            (d.clone(), r.clone(), Rc::clone(m), None)
                         } else {
-                            build_inline_line(
+                            let (d, r, m, c) = build_inline_line(
                                 text,
                                 content_range.clone(),
                                 cursor,
@@ -2909,7 +3101,8 @@ impl Render for MarkdownEditor {
                                 p,
                                 allow_expand,
                                 0,
-                            )
+                            );
+                            (d, r, Rc::from(m), c)
                         };
 
                         let marker_el = match kind {
@@ -3057,10 +3250,9 @@ impl Render for MarkdownEditor {
                                             &line_hl,
                                             p,
                                         );
-                                        (d, r, m)
-                                    })
-                                    .clone();
-                                (d, r, m, None)
+                                        (d, r, Rc::from(m))
+                                    });
+                                (d.clone(), r.clone(), Rc::clone(m), None)
                             } else {
                                 let line_hl: Vec<_> = all_spans
                                     .iter()
@@ -3076,7 +3268,7 @@ impl Render for MarkdownEditor {
                                         (s..e, p.code_token_color(sp.kind), FontWeight::NORMAL, style)
                                     })
                                     .collect();
-                                build_raw_line(
+                                let (d, r, m, c) = build_raw_line(
                                     text,
                                     abs_r.clone(),
                                     cursor,
@@ -3088,7 +3280,8 @@ impl Render for MarkdownEditor {
                                     ink,
                                     &line_hl,
                                     p,
-                                )
+                                );
+                                (d, r, Rc::from(m), c)
                             };
 
                             code_lines_box = code_lines_box.child(
@@ -3899,58 +4092,69 @@ impl Render for MarkdownEditor {
         });
 
         div()
-            .id("markdown-editor-scroll")
-            .key_context("TyporrEditor")
-            .track_focus(&self.focus_handle)
+            .id("markdown-editor-outer")
+            .relative()
             .size_full()
             .bg(p.background)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::enter))
-            .on_action(cx.listener(Self::tab))
-            .on_action(cx.listener(Self::shift_tab))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::undo))
-            .on_action(cx.listener(Self::redo))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(|this, _: &EdBold, _, cx| this.apply_inline("**", "**", cx)))
-            .on_action(cx.listener(|this, _: &EdItalic, _, cx| this.apply_inline("*", "*", cx)))
-            .on_action(cx.listener(|this, _: &EdUnderline, _, cx| this.apply_inline("<u>", "</u>", cx)))
-            .on_action(cx.listener(|this, _: &EdStrike, _, cx| this.apply_inline("~~", "~~", cx)))
-            .on_action(cx.listener(|this, _: &EdHighlight, _, cx| this.apply_inline("==", "==", cx)))
-            .on_action(cx.listener(|this, _: &EdInlineCode, _, cx| this.apply_inline("`", "`", cx)))
-            .on_action(cx.listener(|this, _: &EdLink, _, cx| this.apply_link(cx)))
-            .on_action(cx.listener(|this, _: &EdHeading0, _, cx| this.apply_heading(0, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading1, _, cx| this.apply_heading(1, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading2, _, cx| this.apply_heading(2, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading3, _, cx| this.apply_heading(3, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading4, _, cx| this.apply_heading(4, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading5, _, cx| this.apply_heading(5, cx)))
-            .on_action(cx.listener(|this, _: &EdHeading6, _, cx| this.apply_heading(6, cx)))
-            .on_action(cx.listener(|this, _: &EdQuote, _, cx| this.apply_prefix("> ", cx)))
-            .on_action(cx.listener(|this, _: &EdBulletList, _, cx| this.apply_prefix("- ", cx)))
-            .on_action(cx.listener(|this, _: &EdTaskList, _, cx| this.apply_prefix("- [ ] ", cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(content)
+            .child(
+                div()
+                    .id("markdown-editor-scroll")
+                    .key_context("TyporrEditor")
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .bg(p.background)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .cursor(CursorStyle::IBeam)
+                    .on_action(cx.listener(Self::backspace))
+                    .on_action(cx.listener(Self::delete))
+                    .on_action(cx.listener(Self::enter))
+                    .on_action(cx.listener(Self::tab))
+                    .on_action(cx.listener(Self::shift_tab))
+                    .on_action(cx.listener(Self::left))
+                    .on_action(cx.listener(Self::right))
+                    .on_action(cx.listener(Self::up))
+                    .on_action(cx.listener(Self::down))
+                    .on_action(cx.listener(Self::word_left))
+                    .on_action(cx.listener(Self::word_right))
+                    .on_action(cx.listener(Self::select_left))
+                    .on_action(cx.listener(Self::select_right))
+                    .on_action(cx.listener(Self::select_up))
+                    .on_action(cx.listener(Self::select_down))
+                    .on_action(cx.listener(Self::home))
+                    .on_action(cx.listener(Self::end))
+                    .on_action(cx.listener(Self::select_all))
+                    .on_action(cx.listener(Self::undo))
+                    .on_action(cx.listener(Self::redo))
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(|this, _: &EdBold, _, cx| this.apply_inline("**", "**", cx)))
+                    .on_action(cx.listener(|this, _: &EdItalic, _, cx| this.apply_inline("*", "*", cx)))
+                    .on_action(cx.listener(|this, _: &EdUnderline, _, cx| this.apply_inline("<u>", "</u>", cx)))
+                    .on_action(cx.listener(|this, _: &EdStrike, _, cx| this.apply_inline("~~", "~~", cx)))
+                    .on_action(cx.listener(|this, _: &EdHighlight, _, cx| this.apply_inline("==", "==", cx)))
+                    .on_action(cx.listener(|this, _: &EdInlineCode, _, cx| this.apply_inline("`", "`", cx)))
+                    .on_action(cx.listener(|this, _: &EdLink, _, cx| this.apply_link(cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading0, _, cx| this.apply_heading(0, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading1, _, cx| this.apply_heading(1, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading2, _, cx| this.apply_heading(2, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading3, _, cx| this.apply_heading(3, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading4, _, cx| this.apply_heading(4, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading5, _, cx| this.apply_heading(5, cx)))
+                    .on_action(cx.listener(|this, _: &EdHeading6, _, cx| this.apply_heading(6, cx)))
+                    .on_action(cx.listener(|this, _: &EdQuote, _, cx| this.apply_prefix("> ", cx)))
+                    .on_action(cx.listener(|this, _: &EdBulletList, _, cx| this.apply_prefix("- ", cx)))
+                    .on_action(cx.listener(|this, _: &EdTaskList, _, cx| this.apply_prefix("- [ ] ", cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .child(content),
+            )
+            .child(
+                Scrollbar::vertical(&self.scroll_handle)
+                    .max_fps(scrollbar_fps),
+            )
             .into_any_element()
     }
 }

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::Appearance;
@@ -44,6 +45,104 @@ impl Default for ReturnBehavior {
     }
 }
 
+/// Target UI / smooth-scroll / animation refresh rate tier (game-style FPS selector).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefreshRate {
+    #[serde(rename = "60")]
+    Fps60,
+    #[serde(rename = "90")]
+    Fps90,
+    #[serde(rename = "120")]
+    Fps120,
+    #[serde(rename = "144")]
+    Fps144,
+    #[serde(rename = "native")]
+    Native,
+}
+
+impl Default for RefreshRate {
+    fn default() -> Self {
+        RefreshRate::Fps60
+    }
+}
+
+impl RefreshRate {
+    #[cfg(test)]
+    pub const ALL: [RefreshRate; 5] = [
+        RefreshRate::Fps60,
+        RefreshRate::Fps90,
+        RefreshRate::Fps120,
+        RefreshRate::Fps144,
+        RefreshRate::Native,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            RefreshRate::Fps60 => 0,
+            RefreshRate::Fps90 => 1,
+            RefreshRate::Fps120 => 2,
+            RefreshRate::Fps144 => 3,
+            RefreshRate::Native => 4,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => RefreshRate::Fps90,
+            2 => RefreshRate::Fps120,
+            3 => RefreshRate::Fps144,
+            4 => RefreshRate::Native,
+            _ => RefreshRate::Fps60,
+        }
+    }
+
+    /// Convert an OS-reported display refresh interval into rounded Hz (clamped to sane bounds).
+    pub fn display_hz(interval: Duration) -> Option<u32> {
+        let secs = interval.as_secs_f64();
+        if !secs.is_finite() || secs <= 0.0 {
+            return None;
+        }
+        let hz = (1.0 / secs).round();
+        if !hz.is_finite() || hz < 24.0 || hz > 480.0 {
+            return None;
+        }
+        Some(hz as u32)
+    }
+
+    /// Effective frame interval for animations, smooth wheel scrolling, and frame pacing.
+    /// For fixed tiers (60/90/120/144), returns `1 / fps`; for `Native`, uses the display's
+    /// hardware refresh interval (defaulting to 120 Hz if the platform does not report one).
+    pub fn frame_interval(self, display_interval: Option<Duration>) -> Duration {
+        match self {
+            RefreshRate::Fps60 => Duration::from_nanos(16_666_667),
+            RefreshRate::Fps90 => Duration::from_nanos(11_111_111),
+            RefreshRate::Fps120 => Duration::from_nanos(8_333_333),
+            RefreshRate::Fps144 => Duration::from_nanos(6_944_444),
+            RefreshRate::Native => display_interval
+                .filter(|d| !d.is_zero() && *d >= Duration::from_micros(2_000) && *d <= Duration::from_millis(42))
+                .unwrap_or(Duration::from_nanos(8_333_333)),
+        }
+    }
+
+    /// Target FPS as an integer for display & pacing calculations.
+    pub fn target_fps(self, display_interval: Option<Duration>) -> u32 {
+        match self {
+            RefreshRate::Fps60 => 60,
+            RefreshRate::Fps90 => 90,
+            RefreshRate::Fps120 => 120,
+            RefreshRate::Fps144 => 144,
+            RefreshRate::Native => display_interval
+                .and_then(Self::display_hz)
+                .unwrap_or(120),
+        }
+    }
+
+    /// Maximum drag-scroll FPS passed to GPUI Kit's `Scrollbar::max_fps` (which clamps to 30..=120).
+    pub fn scrollbar_fps(self, display_interval: Option<Duration>) -> usize {
+        (self.target_fps(display_interval) as usize).clamp(30, 120)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -62,6 +161,7 @@ pub struct Preferences {
     pub show_all_files: bool,
     pub font_preset: FontPreset,
     pub return_behavior: ReturnBehavior,
+    pub refresh_rate: RefreshRate,
     pub recent_files: Vec<PathBuf>,
     pub last_folder: Option<PathBuf>,
 }
@@ -84,6 +184,7 @@ impl Default for Preferences {
             show_all_files: false,
             font_preset: FontPreset::Sans,
             return_behavior: ReturnBehavior::Paragraph,
+            refresh_rate: RefreshRate::Fps60,
             recent_files: Vec::new(),
             last_folder: None,
         }
@@ -251,5 +352,36 @@ impl Preferences {
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path);
         self.recent_files.truncate(20);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_rate_defaults_to_60_and_parses_legacy_json() {
+        let prefs: Preferences = serde_json::from_str(r#"{"font_size":18.0}"#).unwrap();
+        assert_eq!(prefs.refresh_rate, RefreshRate::Fps60);
+        assert_eq!(prefs.refresh_rate.target_fps(None), 60);
+        assert_eq!(prefs.refresh_rate.scrollbar_fps(None), 60);
+    }
+
+    #[test]
+    fn refresh_rate_tiers_and_native_display_detection() {
+        assert_eq!(RefreshRate::Fps90.target_fps(None), 90);
+        assert_eq!(RefreshRate::Fps120.target_fps(None), 120);
+        assert_eq!(RefreshRate::Fps144.target_fps(None), 144);
+        assert_eq!(RefreshRate::Fps144.scrollbar_fps(None), 120);
+
+        let hz165 = Duration::from_secs_f64(1.0 / 165.0);
+        assert_eq!(RefreshRate::display_hz(hz165), Some(165));
+        assert_eq!(RefreshRate::Native.target_fps(Some(hz165)), 165);
+        assert_eq!(RefreshRate::Native.frame_interval(Some(hz165)), hz165);
+
+        for (idx, rate) in RefreshRate::ALL.iter().enumerate() {
+            assert_eq!(rate.index(), idx);
+            assert_eq!(RefreshRate::from_index(idx), *rate);
+        }
     }
 }

@@ -1,13 +1,18 @@
 [package]
 name = "typorr"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-description = "A quiet, native, zero-WebView cross-platform Markdown editor built with Rust and GPUI Kit 1.1"
+description = "A quiet, native, zero-WebView cross-platform Markdown editor built with Rust and GPUI Kit"
 
 [dependencies]
 anyhow = "1.0"
 dirs = "6.0"
-gpui-kit = { version = "1.1.0", features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
+    "gpui-fast",
+    "component",
+    "assets",
+    "x11",
+    "web-threads",
     "tree-sitter-markdown",
     "tree-sitter-markdown-inline",
     "tree-sitter-rust",

@@ -9,7 +9,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Sizable, WindowExt, h_resizable, resizable_panel};
 use gpui_kit::{
     App, BoxShadow, ClipboardItem, Context, Entity, FocusHandle, Focusable, HoverListenerMode,
-    KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Subscription, Task, Window,
+    KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Subscription, Window,
     actions, div, point, prelude::*, px, svg,
 };
 
@@ -120,10 +120,19 @@ pub struct TyporrApp {
 
     // Bottom-left dock auto-hide state when file sidebar is collapsed:
     // triggered strictly by the capsule body itself; stays visible while pointer is inside,
-    // and smoothly dissolves (opacity 1 -> 0 with gentle 6px downward glide) over 3 seconds.
+    // and smoothly dissolves (opacity 1 -> 0 with gentle 6px downward glide) over 3 seconds,
+    // paced to the user's configured RefreshRate (60 / 90 / 120 / 144 / Native Hz).
     dock_hovered: bool,
     dock_opacity: f32,
-    _dock_timer: Task<()>,
+    dock_fade_active: bool,
+    dock_fade_start: Option<Instant>,
+    dock_fade_start_opacity: f32,
+    dock_fade_last_step: Option<Instant>,
+
+    // Live hardware display refresh interval tracked via `observe_window_display`
+    display_refresh_interval: Option<Duration>,
+    // Track selection state so plain cursor moves without Outline avoid re-rendering `TyporrApp`
+    last_had_selection: bool,
 
     // GPUI Kit 1.1 native Rope-backed InputState entities
     pub find_input: Entity<InputState>,
@@ -209,6 +218,18 @@ impl TyporrApp {
             _ => {}
         }));
 
+        let display_refresh_interval = window.refresh_interval(cx);
+        let app_weak = cx.entity().downgrade();
+        subs.push(window.observe_window_display(move |window, cx| {
+            let interval = window.refresh_interval(cx);
+            let _ = app_weak.update(cx, |app, cx| {
+                if app.display_refresh_interval != interval {
+                    app.display_refresh_interval = interval;
+                    cx.notify();
+                }
+            });
+        }));
+
         let mut app = Self {
             prefs,
             folder,
@@ -230,7 +251,12 @@ impl TyporrApp {
             creating_file: false,
             dock_hovered: false,
             dock_opacity: 0.0,
-            _dock_timer: Task::ready(()),
+            dock_fade_active: false,
+            dock_fade_start: None,
+            dock_fade_start_opacity: 0.0,
+            dock_fade_last_step: None,
+            display_refresh_interval,
+            last_had_selection: false,
             find_input,
             replace_input,
             palette_input,
@@ -263,7 +289,18 @@ impl TyporrApp {
                     }
                     cx.notify();
                 }
-                EditorEvent::CursorMoved => cx.notify(),
+                EditorEvent::CursorMoved => {
+                    let has_sel = this
+                        .active_tab()
+                        .map(|t| !t.editor.read(cx).buffer.selection().is_empty())
+                        .unwrap_or(false);
+                    let need_shell_update =
+                        this.prefs.show_outline || has_sel || this.last_had_selection;
+                    this.last_had_selection = has_sel;
+                    if need_shell_update {
+                        cx.notify();
+                    }
+                }
                 EditorEvent::SlashTriggered => {
                     this.slash_open = true;
                     cx.notify();
@@ -328,10 +365,12 @@ impl TyporrApp {
     fn reset_dock_auto_hide(&mut self) {
         self.dock_hovered = false;
         self.dock_opacity = 0.0;
-        self._dock_timer = Task::ready(());
+        self.dock_fade_active = false;
+        self.dock_fade_start = None;
+        self.dock_fade_last_step = None;
     }
 
-    fn handle_dock_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    fn handle_dock_hover(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs.show_files {
             return;
         }
@@ -341,45 +380,76 @@ impl TyporrApp {
         self.dock_hovered = hovered;
         if hovered {
             // Instant reveal on entering capsule body (cancel any running fade-out).
-            self._dock_timer = Task::ready(());
+            self.dock_fade_active = false;
+            self.dock_fade_start = None;
+            self.dock_fade_last_step = None;
             if self.dock_opacity < 1.0 {
                 self.dock_opacity = 1.0;
                 cx.notify();
             }
         } else if self.dock_opacity > 0.001 {
-            // Wall-clock 60fps smoothstep dissolve + subtle downward glide over 3 seconds.
-            // Driven explicitly so it never snaps to 0 under Windows reduce-motion settings.
-            let start = Instant::now();
-            let start_opacity = self.dock_opacity;
-            let total_secs = (DOCK_FADE_SECS * start_opacity).max(0.05);
-            self._dock_timer = cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(16)).await;
-                    let t = (start.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
-                    // Smoothstep cubic curve: soft departure, silky mid-dissolve, gentle settle
-                    let eased = t * t * (3.0 - 2.0 * t);
-                    let next_opacity = if t >= 1.0 {
-                        0.0
-                    } else {
-                        (start_opacity * (1.0 - eased)).clamp(0.0, 1.0)
-                    };
-                    let keep_going = this
-                        .update(cx, |app, cx| {
-                            if app.prefs.show_files || app.dock_hovered {
-                                return false;
-                            }
-                            app.dock_opacity = next_opacity;
-                            cx.notify();
-                            t < 1.0
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        break;
-                    }
-                }
-            });
+            // VSync-aligned smoothstep dissolve + subtle downward glide over 3 seconds,
+            // paced to the user's configured RefreshRate (60 / 90 / 120 / 144 / Native Hz).
+            let now = Instant::now();
+            self.dock_fade_active = true;
+            self.dock_fade_start = Some(now);
+            self.dock_fade_start_opacity = self.dock_opacity;
+            self.dock_fade_last_step = Some(now);
+            self.schedule_dock_fade_frame(window, cx);
         } else {
-            self._dock_timer = Task::ready(());
+            self.dock_fade_active = false;
+            self.dock_fade_start = None;
+            self.dock_fade_last_step = None;
+        }
+    }
+
+    fn schedule_dock_fade_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, window, cx| {
+            this.tick_dock_fade(window, cx);
+        });
+    }
+
+    fn tick_dock_fade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dock_fade_active || self.prefs.show_files || self.dock_hovered {
+            self.dock_fade_active = false;
+            return;
+        }
+        let Some(start) = self.dock_fade_start else {
+            self.dock_fade_active = false;
+            return;
+        };
+
+        let now = Instant::now();
+        let display_interval = window.refresh_interval(cx).or(self.display_refresh_interval);
+        let min_interval = self.prefs.refresh_rate.frame_interval(display_interval);
+        let elapsed_since_step = self
+            .dock_fade_last_step
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(min_interval);
+
+        if elapsed_since_step + Duration::from_micros(600) < min_interval {
+            self.schedule_dock_fade_frame(window, cx);
+            return;
+        }
+
+        let total_secs = (DOCK_FADE_SECS * self.dock_fade_start_opacity).max(0.05);
+        let t = (start.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
+        // Smoothstep cubic curve: soft departure, silky mid-dissolve, gentle settle
+        let eased = t * t * (3.0 - 2.0 * t);
+        self.dock_opacity = if t >= 1.0 {
+            0.0
+        } else {
+            (self.dock_fade_start_opacity * (1.0 - eased)).clamp(0.0, 1.0)
+        };
+        self.dock_fade_last_step = Some(now);
+        cx.notify();
+
+        if t < 1.0 {
+            self.schedule_dock_fade_frame(window, cx);
+        } else {
+            self.dock_fade_active = false;
+            self.dock_fade_start = None;
+            self.dock_fade_last_step = None;
         }
     }
 
@@ -1104,8 +1174,8 @@ impl TyporrApp {
             .items_center()
             .justify_center()
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                this.handle_dock_hover(*hovered, cx);
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                this.handle_dock_hover(*hovered, window, cx);
             }))
             .when_some(dock_el, |zone, el| zone.child(el))
     }
@@ -1352,7 +1422,7 @@ impl Render for TyporrApp {
                         && event.position.x <= px(DOCK_OFFSET_LEFT + DOCK_CAPSULE_W)
                         && event.position.y >= vp.height - px(DOCK_OFFSET_BOTTOM + DOCK_CAPSULE_H)
                         && event.position.y <= vp.height - px(DOCK_OFFSET_BOTTOM);
-                    this.handle_dock_hover(in_capsule, cx);
+                    this.handle_dock_hover(in_capsule, window, cx);
                 }
             }))
             // Global window shortcuts
