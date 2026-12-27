@@ -62,6 +62,7 @@ actions!(
         EdHighlight,
         EdInlineCode,
         EdLink,
+        EdImage,
         EdHeading0,
         EdHeading1,
         EdHeading2,
@@ -70,8 +71,13 @@ actions!(
         EdHeading5,
         EdHeading6,
         EdQuote,
+        EdOrderedList,
         EdBulletList,
         EdTaskList,
+        EdCodeBlock,
+        EdMathBlock,
+        EdTable,
+        EdToc,
     ]
 );
 
@@ -109,20 +115,29 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("cmd-x", EdCut, Some("TyporrEditor")),
         KeyBinding::new("ctrl-v", EdPaste, Some("TyporrEditor")),
         KeyBinding::new("cmd-v", EdPaste, Some("TyporrEditor")),
+        // Format (Typora-compatible)
         KeyBinding::new("ctrl-b", EdBold, Some("TyporrEditor")),
         KeyBinding::new("cmd-b", EdBold, Some("TyporrEditor")),
         KeyBinding::new("ctrl-i", EdItalic, Some("TyporrEditor")),
         KeyBinding::new("cmd-i", EdItalic, Some("TyporrEditor")),
         KeyBinding::new("ctrl-u", EdUnderline, Some("TyporrEditor")),
         KeyBinding::new("cmd-u", EdUnderline, Some("TyporrEditor")),
+        KeyBinding::new("alt-shift-5", EdStrike, Some("TyporrEditor")),
+        KeyBinding::new("alt-%", EdStrike, Some("TyporrEditor")),
         KeyBinding::new("ctrl-shift-x", EdStrike, Some("TyporrEditor")),
         KeyBinding::new("cmd-shift-x", EdStrike, Some("TyporrEditor")),
         KeyBinding::new("ctrl-shift-h", EdHighlight, Some("TyporrEditor")),
         KeyBinding::new("cmd-shift-h", EdHighlight, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-`", EdInlineCode, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-~", EdInlineCode, Some("TyporrEditor")),
         KeyBinding::new("ctrl-`", EdInlineCode, Some("TyporrEditor")),
+        KeyBinding::new("cmd-shift-`", EdInlineCode, Some("TyporrEditor")),
         KeyBinding::new("cmd-`", EdInlineCode, Some("TyporrEditor")),
         KeyBinding::new("ctrl-k", EdLink, Some("TyporrEditor")),
         KeyBinding::new("cmd-k", EdLink, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-i", EdImage, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-cmd-i", EdImage, Some("TyporrEditor")),
+        // Paragraph (Typora-compatible)
         KeyBinding::new("ctrl-0", EdHeading0, Some("TyporrEditor")),
         KeyBinding::new("cmd-0", EdHeading0, Some("TyporrEditor")),
         KeyBinding::new("ctrl-1", EdHeading1, Some("TyporrEditor")),
@@ -138,8 +153,27 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("ctrl-6", EdHeading6, Some("TyporrEditor")),
         KeyBinding::new("cmd-6", EdHeading6, Some("TyporrEditor")),
         KeyBinding::new("ctrl-shift-q", EdQuote, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-q", EdQuote, Some("TyporrEditor")),
+        KeyBinding::new("cmd-shift-q", EdQuote, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-[", EdOrderedList, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-{", EdOrderedList, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-o", EdOrderedList, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-]", EdBulletList, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-}", EdBulletList, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-u", EdBulletList, Some("TyporrEditor")),
         KeyBinding::new("ctrl-shift-8", EdBulletList, Some("TyporrEditor")),
+        KeyBinding::new("cmd-shift-8", EdBulletList, Some("TyporrEditor")),
         KeyBinding::new("ctrl-shift-9", EdTaskList, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-x", EdTaskList, Some("TyporrEditor")),
+        KeyBinding::new("cmd-shift-9", EdTaskList, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-k", EdCodeBlock, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-c", EdCodeBlock, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-shift-m", EdMathBlock, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-b", EdMathBlock, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-t", EdTable, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-t", EdTable, Some("TyporrEditor")),
+        KeyBinding::new("ctrl-alt-t", EdToc, Some("TyporrEditor")),
+        KeyBinding::new("cmd-alt-i", EdToc, Some("TyporrEditor")),
     ]);
 }
 
@@ -898,7 +932,7 @@ impl MarkdownEditor {
         let line_h = ed
             .line_height()
             .map(|h| f64::from(f32::from(h)))
-            .unwrap_or_else(|| f64::from((self.prefs.font_size * self.prefs.line_height).round()));
+            .unwrap_or_else(|| f64::from((self.prefs.source_font_size * self.prefs.line_height).round()));
         let top_row = if line_h > 1.0 {
             ((-scroll_y) / line_h).max(0.0).floor() as usize
         } else {
@@ -920,7 +954,7 @@ impl MarkdownEditor {
             let (anchor_offset, sub_px) = self.capture_default_anchor();
             let text = self.buffer.text().to_string();
             let cur_cursor = self.buffer.cursor().min(text.len());
-            let fallback_lh = f64::from((self.prefs.font_size * self.prefs.line_height).round());
+            let fallback_lh = f64::from((self.prefs.source_font_size * self.prefs.line_height).round());
 
             self.syncing_source = true;
             self.source_editor.update(cx, |ed, cx| {
@@ -1096,7 +1130,7 @@ impl MarkdownEditor {
         self.buffer.set_cursor(clamped);
 
         if self.mode == EditorViewMode::Source {
-            let fallback_lh = f64::from((self.prefs.font_size * self.prefs.line_height).round());
+            let fallback_lh = f64::from((self.prefs.source_font_size * self.prefs.line_height).round());
             let mut has_layout = false;
             self.source_editor.update(cx, |ed, cx| {
                 let target = clamped.min(ed.text().len());
@@ -1461,6 +1495,23 @@ impl MarkdownEditor {
     pub fn apply_link(&mut self, cx: &mut Context<Self>) {
         if !self.editable() { return; }
         self.buffer.insert_link();
+        self.after_edit(cx);
+    }
+    pub fn apply_image(&mut self, cx: &mut Context<Self>) {
+        if !self.editable() { return; }
+        let sel = self.buffer.selection();
+        if sel.is_empty() {
+            let start = sel.start;
+            self.buffer.replace_range(sel, "![]()", false);
+            self.buffer.set_cursor(start + 4);
+        } else {
+            let alt = self.buffer.selected_text().to_string();
+            let start = sel.start;
+            let replacement = format!("![{alt}]()");
+            let cursor_pos = start + replacement.len() - 1;
+            self.buffer.replace_range(sel, &replacement, false);
+            self.buffer.set_cursor(cursor_pos);
+        }
         self.after_edit(cx);
     }
     pub fn apply_heading(&mut self, level: u8, cx: &mut Context<Self>) {
@@ -2556,6 +2607,33 @@ mod tests {
         assert_eq!(buf_to_display(&map, 13), 4);
         assert_eq!(buf_to_display(&map, 99), 5);
     }
+
+    #[test]
+    fn all_typora_shortcut_keystrokes_parse_cleanly() {
+        let bindings = [
+            "ctrl-shift-k", "cmd-alt-c",
+            "ctrl-shift-m", "cmd-alt-b",
+            "ctrl-t", "cmd-alt-t",
+            "ctrl-alt-t", "cmd-alt-i",
+            "ctrl-shift-[", "ctrl-{", "cmd-alt-o",
+            "ctrl-shift-]", "ctrl-}", "cmd-alt-u",
+            "ctrl-shift-q", "cmd-alt-q", "cmd-shift-q",
+            "ctrl-shift-9", "cmd-alt-x",
+            "ctrl-shift-`", "ctrl-~", "ctrl-`", "cmd-shift-`",
+            "alt-shift-5", "alt-%", "ctrl-shift-x", "cmd-shift-x",
+            "ctrl-shift-i", "ctrl-cmd-i",
+            "ctrl-shift-1", "ctrl-!", "ctrl-cmd-1",
+            "ctrl-shift-=", "ctrl-+", "ctrl-shift--", "ctrl-_",
+            "ctrl-shift-0", "ctrl-)", "cmd-shift-0",
+            "ctrl-shift-e", "cmd-shift-e",
+        ];
+        for ks in bindings {
+            assert!(
+                gpui_kit::Keystroke::parse(ks).is_ok(),
+                "invalid GPUI keystroke string: {ks}"
+            );
+        }
+    }
 }
 
 impl Render for MarkdownEditor {
@@ -2611,7 +2689,9 @@ impl Render for MarkdownEditor {
             // Text is centered with `inset_x` padding, while `SourceRightScrollbar` sits on the
             // full-width outer container flush against the far-right window/pane border!
             let wheel_scroll = self.source_scroll.clone();
-            let line_h_px = px(line_h);
+            let src_f = self.prefs.source_font_size;
+            let src_line_h = (src_f * lead).round();
+            let line_h_px = px(src_line_h);
             return div()
                 .id("markdown-source-outer")
                 .relative()
@@ -2640,12 +2720,14 @@ impl Render for MarkdownEditor {
                         .pr(px(inset_x))
                         .pt(px(22.0))
                         .pb(px(56.0))
-                        .text_size(px(f))
-                        .line_height(px(line_h))
+                        .text_size(px(src_f))
+                        .line_height(px(src_line_h))
                         .child(
                             Editor::new(&self.source_editor)
                                 .appearance(false)
                                 .bordered(false)
+                                .text_size(px(src_f))
+                                .line_height(px(src_line_h))
                                 .h_full(),
                         ),
                 )
@@ -2656,7 +2738,7 @@ impl Render for MarkdownEditor {
                 .child(SourceScrollSyncElement {
                     source_editor: self.source_editor.clone(),
                     pending: self.pending_source_scroll.clone(),
-                    fallback_line_h: f64::from(line_h),
+                    fallback_line_h: f64::from(src_line_h),
                 })
                 .into_any_element();
         }
@@ -4136,6 +4218,7 @@ impl Render for MarkdownEditor {
                     .on_action(cx.listener(|this, _: &EdHighlight, _, cx| this.apply_inline("==", "==", cx)))
                     .on_action(cx.listener(|this, _: &EdInlineCode, _, cx| this.apply_inline("`", "`", cx)))
                     .on_action(cx.listener(|this, _: &EdLink, _, cx| this.apply_link(cx)))
+                    .on_action(cx.listener(|this, _: &EdImage, _, cx| this.apply_image(cx)))
                     .on_action(cx.listener(|this, _: &EdHeading0, _, cx| this.apply_heading(0, cx)))
                     .on_action(cx.listener(|this, _: &EdHeading1, _, cx| this.apply_heading(1, cx)))
                     .on_action(cx.listener(|this, _: &EdHeading2, _, cx| this.apply_heading(2, cx)))
@@ -4144,8 +4227,15 @@ impl Render for MarkdownEditor {
                     .on_action(cx.listener(|this, _: &EdHeading5, _, cx| this.apply_heading(5, cx)))
                     .on_action(cx.listener(|this, _: &EdHeading6, _, cx| this.apply_heading(6, cx)))
                     .on_action(cx.listener(|this, _: &EdQuote, _, cx| this.apply_prefix("> ", cx)))
+                    .on_action(cx.listener(|this, _: &EdOrderedList, _, cx| this.apply_prefix("1. ", cx)))
                     .on_action(cx.listener(|this, _: &EdBulletList, _, cx| this.apply_prefix("- ", cx)))
                     .on_action(cx.listener(|this, _: &EdTaskList, _, cx| this.apply_prefix("- [ ] ", cx)))
+                    .on_action(cx.listener(|this, _: &EdCodeBlock, _, cx| this.insert_snippet("```\n\n```", 4, cx)))
+                    .on_action(cx.listener(|this, _: &EdMathBlock, _, cx| this.insert_snippet("$$\n\n$$", 3, cx)))
+                    .on_action(cx.listener(|this, _: &EdTable, _, cx| {
+                        this.insert_snippet("| 列 1 | 列 2 | 列 3 |\n|:---|:---:|---:|\n| 内容 | 内容 | 内容 |", 2, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &EdToc, _, cx| this.insert_snippet("[TOC]", 5, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

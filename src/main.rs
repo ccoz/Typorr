@@ -2,6 +2,7 @@
 
 mod assets;
 mod editor;
+mod export_pdf;
 mod i18n;
 mod markdown;
 mod prefs;

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (defaults to v1.1.0)"
+        description: "Release tag name (defaults to v1.2.0)"
         required: false
-        default: "v1.1.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -80,7 +80,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag || 'v1.1.0' }}" }
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag || 'v1.2.0' }}" }
           $ver = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
@@ -120,7 +120,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="${{ inputs.tag || 'v1.1.0' }}"
+            TAG="${{ inputs.tag || 'v1.2.0' }}"
           fi
           ARCH_LABEL="${{ matrix.artifact }}"
           ARCH_LABEL="${ARCH_LABEL#typorr-}"
@@ -199,7 +199,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="${{ inputs.tag || 'v1.1.0' }}"
+            TAG="${{ inputs.tag || 'v1.2.0' }}"
           fi
           STAGE="dist/Typorr-${TAG}-linux-x86_64"
           mkdir -p "$STAGE"
@@ -269,7 +269,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${{ inputs.tag || 'v1.1.0' }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.tag || 'v1.2.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release
@@ -281,7 +281,7 @@ jobs:
           body: |
             ## Typorr ${{ steps.meta.outputs.tag }}
 
-            基于 **Rust + GPUI Fast** 原生渲染构建的跨平台 Markdown 写作编辑器，无需 Electron 或 WebView，启动迅速、内存占用低，支持高刷新率（60 / 90 / 120 / 144 / 原生 Hz）流畅编辑与滚动。
+            基于 **Rust + GPUI Fast** 原生渲染构建的跨平台 Markdown 写作编辑器，无需 Electron 或 WebView，启动迅速、内存占用低，支持高刷新率（60 / 90 / 120 / 144 / 原生 Hz）、Typora 兼容快捷键、独立源码模式字号与原生 PDF 导出。
 
             ### 下载包与覆盖升级说明
             - **Windows 安装版 (推荐)**: `Typorr-${{ steps.meta.outputs.tag }}-windows-x86_64-setup.exe`

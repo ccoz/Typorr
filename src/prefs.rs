@@ -149,6 +149,7 @@ pub struct Preferences {
     pub appearance: Appearance,
     pub language: Language,
     pub font_size: f32,
+    pub source_font_size: f32,
     pub line_height: f32,
     pub follow_window: bool,
     pub text_width: f32,
@@ -172,6 +173,7 @@ impl Default for Preferences {
             appearance: Appearance::Light,
             language: Language::Zh,
             font_size: 16.0,
+            source_font_size: 16.0,
             line_height: 1.72,
             follow_window: true,
             text_width: Self::TEXT_STANDARD,
@@ -230,6 +232,7 @@ impl Preferences {
 
     pub fn sanitize(&mut self) {
         self.font_size = self.font_size.clamp(13.0, 28.0);
+        self.source_font_size = self.source_font_size.clamp(13.0, 28.0);
         self.line_height = self.line_height.clamp(1.4, 2.2);
         self.text_width = self.text_width.clamp(Self::TEXT_NARROW, 1040.0);
         self.side_width = self.side_width.clamp(210.0, 390.0);
@@ -363,6 +366,7 @@ mod tests {
     fn refresh_rate_defaults_to_60_and_parses_legacy_json() {
         let prefs: Preferences = serde_json::from_str(r#"{"font_size":18.0}"#).unwrap();
         assert_eq!(prefs.refresh_rate, RefreshRate::Fps60);
+        assert_eq!(prefs.source_font_size, 16.0);
         assert_eq!(prefs.refresh_rate.target_fps(None), 60);
         assert_eq!(prefs.refresh_rate.scrollbar_fps(None), 60);
     }

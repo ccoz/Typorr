@@ -8,7 +8,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Sizable, WindowExt, h_resizable, resizable_panel};
 use gpui_kit::{
-    App, BoxShadow, ClipboardItem, Context, Entity, FocusHandle, Focusable, HoverListenerMode,
+    App, BoxShadow, Context, Entity, FocusHandle, Focusable, HoverListenerMode,
     KeyBinding, MouseButton, MouseMoveEvent, PathPromptOptions, Subscription, Window,
     actions, div, point, prelude::*, px, svg,
 };
@@ -37,6 +37,7 @@ actions!(
         AppOpenFolder,
         AppSave,
         AppSaveAs,
+        AppExportPdf,
         AppCloseDoc,
         AppToggleSidebar,
         AppToggleOutline,
@@ -49,6 +50,7 @@ actions!(
         AppSettings,
         AppZoomIn,
         AppZoomOut,
+        AppZoomReset,
         AppEscape,
     ]
 );
@@ -59,12 +61,18 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", AppNewDoc, None),
         KeyBinding::new("ctrl-o", AppOpenFile, None),
         KeyBinding::new("cmd-o", AppOpenFile, None),
+        // Outline: Typora (`Ctrl+Shift+1` / `⌃⌘1`) + legacy alias (`Ctrl+Shift+O` / `⌘⇧O`)
+        KeyBinding::new("ctrl-shift-1", AppToggleOutline, None),
+        KeyBinding::new("ctrl-!", AppToggleOutline, None),
+        KeyBinding::new("ctrl-cmd-1", AppToggleOutline, None),
         KeyBinding::new("ctrl-shift-o", AppToggleOutline, None),
         KeyBinding::new("cmd-shift-o", AppToggleOutline, None),
         KeyBinding::new("ctrl-s", AppSave, None),
         KeyBinding::new("cmd-s", AppSave, None),
         KeyBinding::new("ctrl-shift-s", AppSaveAs, None),
         KeyBinding::new("cmd-shift-s", AppSaveAs, None),
+        KeyBinding::new("ctrl-shift-e", AppExportPdf, None),
+        KeyBinding::new("cmd-shift-e", AppExportPdf, None),
         KeyBinding::new("ctrl-w", AppCloseDoc, None),
         KeyBinding::new("cmd-w", AppCloseDoc, None),
         KeyBinding::new("ctrl-shift-l", AppToggleSidebar, None),
@@ -82,10 +90,18 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-p", AppQuickOpen, None),
         KeyBinding::new("ctrl-,", AppSettings, None),
         KeyBinding::new("cmd-,", AppSettings, None),
+        // Zoom: Typora (`Ctrl+Shift+=/- /0`) + standard (`Ctrl+=/ -`)
+        KeyBinding::new("ctrl-shift-=", AppZoomIn, None),
+        KeyBinding::new("ctrl-+", AppZoomIn, None),
         KeyBinding::new("ctrl-=", AppZoomIn, None),
         KeyBinding::new("cmd-=", AppZoomIn, None),
+        KeyBinding::new("ctrl-shift--", AppZoomOut, None),
+        KeyBinding::new("ctrl-_", AppZoomOut, None),
         KeyBinding::new("ctrl--", AppZoomOut, None),
         KeyBinding::new("cmd--", AppZoomOut, None),
+        KeyBinding::new("ctrl-shift-0", AppZoomReset, None),
+        KeyBinding::new("ctrl-)", AppZoomReset, None),
+        KeyBinding::new("cmd-shift-0", AppZoomReset, None),
         KeyBinding::new("escape", AppEscape, None),
     ]);
 }
@@ -505,8 +521,27 @@ impl TyporrApp {
         self.apply_prefs_change(Some(window), cx);
     }
 
-    pub fn set_font_size(&mut self, size: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.font_size = size.clamp(13.0, 28.0);
+    pub fn adjust_source_font_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.source_font_size = (self.prefs.source_font_size + delta).clamp(13.0, 28.0);
+        self.apply_prefs_change(Some(window), cx);
+    }
+
+    /// Zooms the font size of whichever mode (Default vs Source) is currently active.
+    pub fn adjust_active_font_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_source(cx) {
+            self.adjust_source_font_size(delta, window, cx);
+        } else {
+            self.adjust_font_size(delta, window, cx);
+        }
+    }
+
+    /// Resets the font size of the currently active mode back to 16pt.
+    pub fn reset_active_font_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_source(cx) {
+            self.prefs.source_font_size = 16.0;
+        } else {
+            self.prefs.font_size = 16.0;
+        }
         self.apply_prefs_change(Some(window), cx);
     }
 
@@ -824,15 +859,90 @@ impl TyporrApp {
         }
     }
 
-    pub fn copy_ai_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab() {
+    pub fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let markdown = {
             let ed = tab.editor.read(cx);
-            let sel = ed.buffer.selected_text();
-            let body = if sel.is_empty() { ed.buffer.text() } else { sel };
-            let formatted = format!("# {}\n\n{}", tab.display_name(), body);
-            cx.write_to_clipboard(ClipboardItem::new_string(formatted));
-            self.notify_success(t(self.prefs.language, "已复制为 AI 上下文", "Copied as AI context"), window, cx);
-        }
+            if ed.mode == EditorViewMode::Source {
+                ed.source_editor.read(cx).value().to_string()
+            } else {
+                ed.buffer.text().to_string()
+            }
+        };
+        let doc_dir = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .or_else(|| self.folder.clone());
+        let save_dir = doc_dir
+            .clone()
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let base_name = tab.display_name();
+        let stem = PathBuf::from(&base_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let suggested = format!("{stem}.pdf");
+        let prefs = self.prefs.clone();
+        let lang = self.prefs.language;
+
+        let rx = cx.prompt_for_new_path(&save_dir, Some(&suggested));
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut path))) = rx.await {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| !e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(true)
+                {
+                    path.set_extension("pdf");
+                }
+                let out_path = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::export_pdf::export_markdown_to_pdf(
+                            &markdown,
+                            &stem,
+                            &prefs,
+                            doc_dir.as_deref(),
+                            &out_path,
+                        )
+                    })
+                    .await;
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            let fname = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let msg = if lang == crate::prefs::Language::Zh {
+                                format!("已导出 PDF：{fname}")
+                            } else {
+                                format!("Exported PDF: {fname}")
+                            };
+                            app.notify_success(msg, window, cx);
+                        }
+                        Err(err) => {
+                            let msg = if lang == crate::prefs::Language::Zh {
+                                format!("导出 PDF 失败：{err}")
+                            } else {
+                                format!("PDF export failed: {err}")
+                            };
+                            app.notify_error(msg, window, cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     // Find & Replace
@@ -1431,6 +1541,7 @@ impl Render for TyporrApp {
             .on_action(cx.listener(|this, _: &AppOpenFolder, window, cx| this.prompt_open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &AppSave, window, cx| this.save_active(false, window, cx)))
             .on_action(cx.listener(|this, _: &AppSaveAs, window, cx| this.save_active(true, window, cx)))
+            .on_action(cx.listener(|this, _: &AppExportPdf, window, cx| this.export_pdf(window, cx)))
             .on_action(cx.listener(|this, _: &AppCloseDoc, window, cx| {
                 let idx = this.active_tab;
                 this.close_tab(idx, window, cx);
@@ -1447,8 +1558,9 @@ impl Render for TyporrApp {
                 this.settings_open = !this.settings_open;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &AppZoomIn, window, cx| this.adjust_font_size(1.0, window, cx)))
-            .on_action(cx.listener(|this, _: &AppZoomOut, window, cx| this.adjust_font_size(-1.0, window, cx)))
+            .on_action(cx.listener(|this, _: &AppZoomIn, window, cx| this.adjust_active_font_size(1.0, window, cx)))
+            .on_action(cx.listener(|this, _: &AppZoomOut, window, cx| this.adjust_active_font_size(-1.0, window, cx)))
+            .on_action(cx.listener(|this, _: &AppZoomReset, window, cx| this.reset_active_font_size(window, cx)))
             .on_action(cx.listener(|this, _: &AppEscape, window, cx| {
                 if this.menu_open {
                     this.menu_open = false;

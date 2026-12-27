@@ -247,6 +247,7 @@ impl TyporrApp {
         };
 
         let f = self.prefs.font_size;
+        let src_f = self.prefs.source_font_size;
         let fps_idx = self.prefs.refresh_rate.index();
         let display_hz = window
             .refresh_interval(cx)
@@ -323,9 +324,9 @@ impl TyporrApp {
                     .flex_col()
                     .gap(px(14.0))
                     .child(section_title(t(lang, "排版", "Typography"), p))
-                    // Font size stepper
+                    // Font size stepper (Default Mode)
                     .child(
-                        setting_row(t(lang, "字号", "Font Size"), p).child(
+                        setting_row(t(lang, "正文字号", "Body Font Size"), p).child(
                             div()
                                 .h(px(30.0))
                                 .px(px(4.0))
@@ -358,6 +359,48 @@ impl TyporrApp {
                                         .xsmall()
                                         .label("+")
                                         .on_click(cx.listener(|this, _, window, cx| this.adjust_font_size(1.0, window, cx))),
+                                ),
+                        ),
+                    )
+                    // Source Mode font size stepper (defaults to 16 pt)
+                    .child(
+                        setting_row(t(lang, "源码模式字号", "Source Font Size"), p).child(
+                            div()
+                                .h(px(30.0))
+                                .px(px(4.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.card)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Button::new("src-font-dec")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("−")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.adjust_source_font_size(-1.0, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(44.0))
+                                        .text_center()
+                                        .text_size(px(13.0))
+                                        .text_color(p.foreground)
+                                        .child(format!("{} pt", src_f.round() as i32)),
+                                )
+                                .child(
+                                    Button::new("src-font-inc")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("+")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.adjust_source_font_size(1.0, window, cx);
+                                        })),
                                 ),
                         ),
                     )
@@ -452,7 +495,7 @@ impl TyporrApp {
                             .border_1()
                             .border_color(p.border)
                             .font_family(self.prefs.mono_font_family())
-                            .text_size(px((f - 2.0).max(12.0)))
+                            .text_size(px(src_f))
                             .text_color(p.foreground)
                             .child("const check = (n: number) => n !== 0 ? \"1lI\" : \"0O\" // {} []"),
                     ),
@@ -535,22 +578,28 @@ impl TyporrApp {
     fn render_prefs_shortcuts(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let lang = self.prefs.language;
+        let sk = |win: &'static str, mac: &'static str| -> &'static str {
+            if cfg!(target_os = "macos") { mac } else { win }
+        };
 
         let rows = [
-            (t(lang, "新建文稿", "New Note"), "Ctrl+N"),
-            (t(lang, "打开文稿", "Open File"), "Ctrl+O"),
-            (t(lang, "保存文稿", "Save"), "Ctrl+S"),
-            (t(lang, "查找 / 替换", "Find / Replace"), "Ctrl+F / Ctrl+H"),
-            (t(lang, "快速打开", "Quick Open"), "Ctrl+P"),
-            (t(lang, "命令面板", "Command Palette"), "Ctrl+Shift+P"),
-            (t(lang, "切换源码 / 默认模式", "Toggle Source / Default Mode"), "Ctrl+/"),
+            (t(lang, "新建 / 打开 / 保存 / 另存为", "New / Open / Save / Save As"), sk("Ctrl+N / O / S / Shift+S", "⌘N / O / S / ⇧S")),
+            (t(lang, "导出 PDF", "Export PDF"), sk("Ctrl+Shift+E", "⌘⇧E")),
+            (t(lang, "快速打开 / 命令面板", "Quick Open / Command Palette"), sk("Ctrl+P / Ctrl+Shift+P", "⌘P / ⌘⇧P")),
+            (t(lang, "查找 / 查找与替换", "Find / Replace"), sk("Ctrl+F / Ctrl+H", "⌘F / ⌘⌥F")),
+            (t(lang, "切换源码 / 默认模式", "Toggle Source / Default Mode"), sk("Ctrl+/", "⌘/")),
             (t(lang, "专注模式", "Focus Mode"), "F8"),
-            (t(lang, "文件侧栏 / 大纲", "Sidebar / Outline"), "Ctrl+Shift+L / O"),
-            (t(lang, "加粗 / 斜体 / 链接", "Bold / Italic / Link"), "Ctrl+B / I / K"),
-            (t(lang, "标题 1–6 / 正文", "Heading 1–6 / Paragraph"), "Ctrl+1..6 / 0"),
-            (t(lang, "行内代码 / 高亮 / 删除线", "Code / Highlight / Strike"), "Ctrl+` / Shift+H / Shift+X"),
-            (t(lang, "放大 / 缩小字号", "Zoom In / Out"), "Ctrl+= / Ctrl+-"),
-            (t(lang, "偏好设置", "Preferences"), "Ctrl+,"),
+            (t(lang, "文件侧栏 / 大纲", "Sidebar / Outline"), sk("Ctrl+Shift+L / Ctrl+Shift+1", "⌘⇧L / ⌃⌘1")),
+            (t(lang, "标题 1–6 / 正文段落", "Heading 1–6 / Paragraph"), sk("Ctrl+1..6 / Ctrl+0", "⌘1..6 / ⌘0")),
+            (t(lang, "引用", "Blockquote"), sk("Ctrl+Shift+Q", "⌘⌥Q")),
+            (t(lang, "有序列表 / 无序列表 / 任务列表", "Ordered / Bullet / Task List"), sk("Ctrl+Shift+[ / ] / 9", "⌘⌥O / U / X")),
+            (t(lang, "插入代码块 / 插入公式块", "Insert Code / Math Block"), sk("Ctrl+Shift+K / Ctrl+Shift+M", "⌘⌥C / ⌘⌥B")),
+            (t(lang, "插入表格 / 插入目录 [TOC]", "Insert Table / [TOC]"), sk("Ctrl+T / Ctrl+Alt+T", "⌘⌥T / ⌘⌥I")),
+            (t(lang, "加粗 / 斜体 / 下划线", "Bold / Italic / Underline"), sk("Ctrl+B / I / U", "⌘B / I / U")),
+            (t(lang, "行内代码 / 高亮 / 删除线", "Inline Code / Highlight / Strike"), sk("Ctrl+Shift+` / Shift+H / Alt+Shift+5", "⌘⇧` / ⌘⇧H / ⌘⇧X")),
+            (t(lang, "插入链接 / 插入图片", "Insert Link / Image"), sk("Ctrl+K / Ctrl+Shift+I", "⌘K / ⌃⌘I")),
+            (t(lang, "放大 / 缩小 / 重置字号", "Zoom In / Out / Reset"), sk("Ctrl+Shift+= / - / 0", "⌘= / ⌘- / ⌘⇧0")),
+            (t(lang, "偏好设置", "Preferences"), sk("Ctrl+,", "⌘,")),
         ];
 
         let mut table = div().flex().flex_col().gap(px(2.0));

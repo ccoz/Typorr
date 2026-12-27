@@ -43,19 +43,23 @@ impl TyporrApp {
         let mut entries: Vec<PaletteEntry> = Vec::new();
         match kind {
             PaletteKind::Commands => {
+                let sk = |win: &'static str, mac: &'static str| -> &'static str {
+                    if cfg!(target_os = "macos") { mac } else { win }
+                };
                 let all: Vec<PaletteEntry> = vec![
-                    PaletteEntry::Command { label: t(lang, "新建文稿", "New Note"), shortcut: "Ctrl+N", icon: Icon::SquarePen, run: Box::new(|a, w, cx| a.new_document(w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "打开文稿…", "Open File…"), shortcut: "Ctrl+O", icon: Icon::FileText, run: Box::new(|a, w, cx| a.prompt_open_file(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "新建文稿", "New Note"), shortcut: sk("Ctrl+N", "⌘N"), icon: Icon::SquarePen, run: Box::new(|a, w, cx| a.new_document(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "打开文稿…", "Open File…"), shortcut: sk("Ctrl+O", "⌘O"), icon: Icon::FileText, run: Box::new(|a, w, cx| a.prompt_open_file(w, cx)) },
                     PaletteEntry::Command { label: t(lang, "打开文件夹…", "Open Folder…"), shortcut: "", icon: Icon::FolderOpen, run: Box::new(|a, w, cx| a.prompt_open_folder(w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "保存", "Save"), shortcut: "Ctrl+S", icon: Icon::Check, run: Box::new(|a, w, cx| a.save_active(false, w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "切换源码 / 默认模式", "Toggle Source / Default Mode"), shortcut: "Ctrl+/", icon: Icon::Code, run: Box::new(|a, w, cx| a.toggle_source(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "保存", "Save"), shortcut: sk("Ctrl+S", "⌘S"), icon: Icon::Check, run: Box::new(|a, w, cx| a.save_active(false, w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "导出 PDF…", "Export PDF…"), shortcut: sk("Ctrl+Shift+E", "⌘⇧E"), icon: Icon::ExternalLink, run: Box::new(|a, w, cx| a.export_pdf(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "切换源码 / 默认模式", "Toggle Source / Default Mode"), shortcut: sk("Ctrl+/", "⌘/"), icon: Icon::Code, run: Box::new(|a, w, cx| a.toggle_source(w, cx)) },
                     PaletteEntry::Command { label: t(lang, "切换专注模式", "Toggle Focus Mode"), shortcut: "F8", icon: Icon::Lamp, run: Box::new(|a, w, cx| a.toggle_focus(w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "切换文件侧栏", "Toggle Sidebar"), shortcut: "Ctrl+Shift+L", icon: Icon::Sidebar, run: Box::new(|a, w, cx| a.toggle_sidebar(w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "切换大纲", "Toggle Outline"), shortcut: "Ctrl+Shift+O", icon: Icon::Indent, run: Box::new(|a, w, cx| a.toggle_outline(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "切换文件侧栏", "Toggle Sidebar"), shortcut: sk("Ctrl+Shift+L", "⌘⇧L"), icon: Icon::Sidebar, run: Box::new(|a, w, cx| a.toggle_sidebar(w, cx)) },
+                    PaletteEntry::Command { label: t(lang, "切换大纲", "Toggle Outline"), shortcut: sk("Ctrl+Shift+1", "⌃⌘1"), icon: Icon::Indent, run: Box::new(|a, w, cx| a.toggle_outline(w, cx)) },
                     PaletteEntry::Command { label: t(lang, "主题：暖纸浅色", "Theme: Warm Paper"), shortcut: "", icon: Icon::Palette, run: Box::new(|a, w, cx| a.set_appearance(Appearance::Light, w, cx)) },
                     PaletteEntry::Command { label: t(lang, "主题：炭墨深色", "Theme: Charcoal Ink"), shortcut: "", icon: Icon::Palette, run: Box::new(|a, w, cx| a.set_appearance(Appearance::Dark, w, cx)) },
                     PaletteEntry::Command { label: t(lang, "主题：和纸・印刷", "Theme: Kami Editorial"), shortcut: "", icon: Icon::Palette, run: Box::new(|a, w, cx| a.set_appearance(Appearance::Kami, w, cx)) },
-                    PaletteEntry::Command { label: t(lang, "偏好设置", "Preferences"), shortcut: "Ctrl+,", icon: Icon::Settings, run: Box::new(|a, _, cx| { a.settings_open = true; cx.notify(); }) },
+                    PaletteEntry::Command { label: t(lang, "偏好设置", "Preferences"), shortcut: sk("Ctrl+,", "⌘,"), icon: Icon::Settings, run: Box::new(|a, _, cx| { a.settings_open = true; cx.notify(); }) },
                 ];
                 for e in all {
                     if let PaletteEntry::Command { label, .. } = &e {

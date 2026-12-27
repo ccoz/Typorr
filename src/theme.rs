@@ -272,6 +272,7 @@ pub fn sync_gpui_kit_theme(prefs: &Preferences, window: Option<&mut Window>, cx:
     let theme = Theme::global_mut(cx);
     theme.font_family = prefs.body_font_family().into();
     theme.mono_font_family = prefs.mono_font_family().into();
+    theme.mono_font_size = px(prefs.source_font_size);
     theme.radius = px(8.0);
     theme.radius_lg = px(10.0);
 
