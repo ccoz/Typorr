@@ -1,0 +1,28 @@
+[package]
+name = "typorr"
+version = "1.0.0"
+edition = "2024"
+description = "A quiet, native, zero-WebView cross-platform Markdown editor built with Rust and GPUI Kit 1.1"
+
+[dependencies]
+anyhow = "1.0"
+dirs = "6.0"
+gpui-kit = { version = "1.1.0", features = [
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-typescript",
+] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-segmentation = "1.12"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
