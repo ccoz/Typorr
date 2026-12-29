@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (defaults to v1.2.0)"
+        description: "Release tag name (defaults to v1.2.1)"
         required: false
-        default: "v1.2.0"
+        default: "v1.2.1"
 
 permissions:
   contents: write
@@ -80,7 +80,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag || 'v1.2.0' }}" }
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag || 'v1.2.1' }}" }
           $ver = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
@@ -120,7 +120,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="${{ inputs.tag || 'v1.2.0' }}"
+            TAG="${{ inputs.tag || 'v1.2.1' }}"
           fi
           ARCH_LABEL="${{ matrix.artifact }}"
           ARCH_LABEL="${ARCH_LABEL#typorr-}"
@@ -199,7 +199,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG="${{ inputs.tag || 'v1.2.0' }}"
+            TAG="${{ inputs.tag || 'v1.2.1' }}"
           fi
           STAGE="dist/Typorr-${TAG}-linux-x86_64"
           mkdir -p "$STAGE"
@@ -269,7 +269,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${{ inputs.tag || 'v1.2.0' }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.tag || 'v1.2.1' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release

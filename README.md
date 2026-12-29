@@ -61,10 +61,10 @@ Typorr 以 GPU 原生渲染打造安静、轻盈的纸面写作空间：无需 E
 
 | 平台                      | 推荐安装包                               | 安装与覆盖升级方式                                                                                                                 |
 | ------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| **Windows (x64)**         | `Typorr-v1.2.0-windows-x86_64-setup.exe` | 支持自定义安装路径；**升级时直接运行新版安装器即可自动识别原路径、关闭运行中进程并原地覆盖升级**                                   |
-| **Windows 便携版**        | `Typorr-v1.2.0-windows-x86_64.zip`       | 解压即用，升级时直接替换 `Typorr.exe`                                                                                              |
-| **macOS (Apple Silicon)** | `Typorr-v1.2.0-macos-aarch64.tar.gz`     | 解压并将 `Typorr.app` 拖入 `/Applications`；首次打开如遇未公证提示可运行 `xattr -dr com.apple.quarantine /Applications/Typorr.app` |
-| **Linux (x64)**           | `Typorr-v1.2.0-linux-x86_64.tar.gz`      | 解压后运行 `./install.sh` 一键安装或覆盖升级至 `~/.local/bin/typorr`，也可直接运行 `./typorr`                                      |
+| **Windows (x64)**         | `Typorr-v1.2.1-windows-x86_64-setup.exe` | 支持自定义安装路径；**升级时直接运行新版安装器即可自动识别原路径、关闭运行中进程并原地覆盖升级**                                   |
+| **Windows 便携版**        | `Typorr-v1.2.1-windows-x86_64.zip`       | 解压即用，升级时直接替换 `Typorr.exe`                                                                                              |
+| **macOS (Apple Silicon)** | `Typorr-v1.2.1-macos-aarch64.tar.gz`     | 解压并将 `Typorr.app` 拖入 `/Applications`；首次打开如遇未公证提示可运行 `xattr -dr com.apple.quarantine /Applications/Typorr.app` |
+| **Linux (x64)**           | `Typorr-v1.2.1-linux-x86_64.tar.gz`      | 解压后运行 `./install.sh` 一键安装或覆盖升级至 `~/.local/bin/typorr`，也可直接运行 `./typorr`                                      |
 
 所有平台覆盖升级均完整保留个人配置与偏好设置。
 

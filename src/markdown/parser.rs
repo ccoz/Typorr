@@ -4,6 +4,10 @@ use std::ops::Range;
 #[derive(Clone, Debug)]
 pub struct Block {
     pub range: Range<usize>,
+    /// Visual container indentation in space columns (`\t` = 4), used when blocks
+    /// (code blocks, continuation paragraphs, quotes, tables, math blocks, images)
+    /// are nested inside single- or multi-level list items.
+    pub indent: usize,
     pub kind: BlockKind,
 }
 
@@ -50,6 +54,8 @@ pub enum BlockKind {
     CodeBlock {
         language: String,
         code_range: Range<usize>,
+        /// Number of leading blockquote `>` prefixes on each line (non-zero when nested inside a blockquote).
+        quote_depth: usize,
     },
     MathBlock {
         body_range: Range<usize>,
@@ -149,6 +155,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 let body_end = if j > 1 { lines[j - 1].end } else { body_start };
                 blocks.push(Block {
                     range: start..end,
+                    indent: 0,
                     kind: BlockKind::FrontMatter {
                         kind: if delim == "---" { "YAML" } else { "TOML" },
                         body_range: body_start..body_end,
@@ -168,25 +175,37 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if trimmed.is_empty() {
             blocks.push(Block {
                 range: line_range,
+                indent: 0,
                 kind: BlockKind::Blank,
             });
             i += 1;
             continue;
         }
 
-        // Fenced Code Block (``` or ~~~)
-        if let Some((fence_char, fence_len, lang)) = parse_fence_open(line) {
+        // Fenced Code Block (``` or ~~~), supporting arbitrary list indentation (4, 6, 8+ spaces / tabs)
+        // AND fenced code blocks nested inside blockquotes (`> ```lang`, `> > ```lang`, `    > ```lang`).
+        if let Some((container_indent, quote_depth, fence_char, fence_len, lang)) =
+            parse_fence_open_nested(line)
+        {
             let start = line_range.start;
             let mut j = i + 1;
             let mut close_line = None;
+            let mut stop_before = None;
             while j < total {
                 let raw_cand = text[lines[j].clone()].trim_end_matches('\r');
-                let lead_sp = raw_cand.bytes().take_while(|&b| b == b' ').count();
-                let candidate = raw_cand.trim();
-                if lead_sp <= 3
-                    && candidate.len() >= fence_len
-                    && candidate.bytes().all(|b| b == fence_char)
-                {
+                let check_slice = if quote_depth > 0 {
+                    let (_, qd, q_off) = parse_blockquote_prefix(raw_cand);
+                    if qd < quote_depth {
+                        // Blockquote container ended before a closing fence appeared
+                        stop_before = Some(j);
+                        break;
+                    }
+                    &raw_cand[q_off..]
+                } else {
+                    raw_cand
+                };
+                let candidate = check_slice.trim();
+                if candidate.len() >= fence_len && candidate.bytes().all(|b| b == fence_char) {
                     close_line = Some(j);
                     break;
                 }
@@ -205,24 +224,33 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 };
                 (lines[cj].end, code_start..code_end, cj + 1)
             } else {
-                let code_start = if i + 1 < total {
+                let end_idx = stop_before.unwrap_or(total);
+                let code_start = if i + 1 < end_idx {
                     lines[i + 1].start
                 } else {
                     line_range.end
                 };
-                let last_end = lines[total - 1].end;
-                (last_end, code_start..last_end, total)
+                let last_end = if end_idx > i + 1 {
+                    lines[end_idx - 1].end
+                } else {
+                    line_range.end
+                };
+                (last_end, code_start..last_end, end_idx)
             };
             blocks.push(Block {
                 range: start..end,
+                indent: container_indent,
                 kind: BlockKind::CodeBlock {
                     language: lang,
                     code_range,
+                    quote_depth,
                 },
             });
             i = next_i;
             continue;
         }
+
+        let (line_indent, _) = leading_indent_cols(line);
 
         // Display Math Block (`$$ ... $$`)
         if trimmed == "$$" || (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4) {
@@ -231,6 +259,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 let inner_end = line_range.start + line.rfind("$$").unwrap_or(line.len());
                 blocks.push(Block {
                     range: line_range,
+                    indent: line_indent,
                     kind: BlockKind::MathBlock {
                         body_range: inner_start..inner_end.max(inner_start),
                     },
@@ -259,6 +288,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 };
                 blocks.push(Block {
                     range: start..end,
+                    indent: line_indent,
                     kind: BlockKind::MathBlock { body_range },
                 });
                 i = next_i;
@@ -270,6 +300,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if trimmed.eq_ignore_ascii_case("[TOC]") {
             blocks.push(Block {
                 range: line_range,
+                indent: line_indent,
                 kind: BlockKind::Toc,
             });
             i += 1;
@@ -282,6 +313,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             let content_end = (marker_end + content_len).min(line_range.end);
             blocks.push(Block {
                 range: line_range.clone(),
+                indent: 0,
                 kind: BlockKind::Heading {
                     level,
                     marker_range: line_range.start..marker_end,
@@ -296,6 +328,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if is_horizontal_rule(trimmed) {
             blocks.push(Block {
                 range: line_range,
+                indent: line_indent,
                 kind: BlockKind::HorizontalRule,
             });
             i += 1;
@@ -321,6 +354,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 let end = lines[j - 1].end;
                 blocks.push(Block {
                     range: start..end,
+                    indent: line_indent,
                     kind: BlockKind::Table {
                         headers,
                         alignments,
@@ -332,17 +366,25 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             }
         }
 
-        // Blockquote (`> ...`, supporting multi-level `> > ...`)
+        // Blockquote (`> ...`, supporting multi-level `> > ...` and quotes nested inside lists `    > ...`)
         if trimmed.starts_with('>') {
             let start = line_range.start;
             let mut q_lines = Vec::new();
             let mut j = i;
+            let mut block_indent = 0usize;
             while j < total {
                 let ql = text[lines[j].clone()].trim_end_matches('\r');
                 if !ql.trim_start().starts_with('>') {
                     break;
                 }
-                let (depth, offset) = parse_blockquote_prefix(ql);
+                // Stop before a fenced code block inside the blockquote so it renders as a CodeBlock
+                if j > i && parse_fence_open_nested(ql).is_some() {
+                    break;
+                }
+                let (q_indent, depth, offset) = parse_blockquote_prefix(ql);
+                if j == i {
+                    block_indent = q_indent;
+                }
                 let content_start = (lines[j].start + offset).min(lines[j].end);
                 q_lines.push(BlockquoteLine {
                     depth,
@@ -353,6 +395,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             let end = lines[j - 1].end;
             blocks.push(Block {
                 range: start..end,
+                indent: block_indent,
                 kind: BlockKind::Blockquote { lines: q_lines },
             });
             i = j;
@@ -363,6 +406,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if let Some(item) = parse_list_item(line, line_range.start, line_range.end) {
             blocks.push(Block {
                 range: line_range,
+                indent: 0,
                 kind: item,
             });
             i += 1;
@@ -373,6 +417,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if let Some((label, content_offset)) = parse_footnote_def(line) {
             blocks.push(Block {
                 range: line_range.clone(),
+                indent: 0,
                 kind: BlockKind::FootnoteDef {
                     label,
                     content_range: (line_range.start + content_offset)..line_range.end,
@@ -399,6 +444,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             }
             blocks.push(Block {
                 range: start..end,
+                indent: line_indent,
                 kind: BlockKind::HtmlComment,
             });
             i = (j + 1).min(total);
@@ -412,6 +458,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if let Some((end_j, alt, url, width, centered)) = parse_multiline_html_image(text, &lines, i) {
             blocks.push(Block {
                 range: line_range.start..lines[end_j].end,
+                indent: line_indent,
                 kind: BlockKind::Image {
                     alt,
                     url,
@@ -427,6 +474,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
         if let Some((alt, url, width, centered)) = parse_standalone_image(trimmed) {
             blocks.push(Block {
                 range: line_range,
+                indent: line_indent,
                 kind: BlockKind::Image {
                     alt,
                     url,
@@ -438,9 +486,10 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             continue;
         }
 
-        // Paragraph (kept line-by-line for crisp per-line live editing)
+        // Paragraph (kept line-by-line for crisp per-line live editing; preserves list-continuation indent)
         blocks.push(Block {
             range: line_range,
+            indent: line_indent,
             kind: BlockKind::Paragraph,
         });
         i += 1;
@@ -463,10 +512,100 @@ pub fn line_slices(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-fn parse_blockquote_prefix(line: &str) -> (usize, usize) {
+/// Measure leading indentation in visual space columns (`\t` = 4) and byte length.
+pub fn leading_indent_cols(line: &str) -> (usize, usize) {
+    let mut cols = 0usize;
+    let mut bytes = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => {
+                cols += 1;
+                bytes += 1;
+            }
+            b'\t' => {
+                cols += 4;
+                bytes += 1;
+            }
+            _ => break,
+        }
+    }
+    (cols, bytes)
+}
+
+/// Strip up to `quote_depth` blockquote `>` markers and up to `max_indent_cols` space columns
+/// from the start of `line`, returning the byte offset of the visible content.
+pub fn strip_indent_and_quote_prefix(line: &str, max_indent_cols: usize, quote_depth: usize) -> usize {
     let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut depth = 0;
+    let mut i = 0usize;
+
+    if quote_depth > 0 {
+        // Skip leading container indentation before the first `>`
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let mut stripped_q = 0usize;
+        while i < bytes.len() && stripped_q < quote_depth {
+            let mut sp = 0usize;
+            while i + sp < bytes.len() && sp < 3 && bytes[i + sp] == b' ' {
+                sp += 1;
+            }
+            if bytes.get(i + sp) == Some(&b'>') {
+                stripped_q += 1;
+                i += sp + 1;
+                if bytes.get(i) == Some(&b' ') {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    if max_indent_cols > 0 {
+        let mut cols = 0usize;
+        while i < bytes.len() && cols < max_indent_cols {
+            match bytes[i] {
+                b' ' => {
+                    cols += 1;
+                    i += 1;
+                }
+                b'\t' if cols + 4 <= max_indent_cols => {
+                    cols += 4;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    i
+}
+
+/// Produce a clean dedented string for a code block (stripping list-container indent & blockquote
+/// `>` prefixes per line while preserving relative code indentation) for Copy and PDF/syntax highlighting.
+pub fn dedent_code_block(code: &str, indent: usize, quote_depth: usize) -> String {
+    if indent == 0 && quote_depth == 0 {
+        return code.to_string();
+    }
+    let mut out = String::with_capacity(code.len());
+    for (idx, rl) in line_slices(code).into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = &code[rl];
+        let strip = strip_indent_and_quote_prefix(line, if quote_depth > 0 { 0 } else { indent }, quote_depth);
+        out.push_str(&line[strip..]);
+    }
+    out
+}
+
+/// Parse leading blockquote `>` prefixes, supporting arbitrary container indentation before the
+/// first `>` (e.g. a blockquote nested inside a list item `    > quote`).
+/// Returns `(container_indent_cols, quote_depth, content_byte_offset)`.
+fn parse_blockquote_prefix(line: &str) -> (usize, usize, usize) {
+    let bytes = line.as_bytes();
+    let (container_indent, mut i) = leading_indent_cols(line);
+    let mut depth = 0usize;
     while i < bytes.len() {
         let mut spaces = 0;
         while i + spaces < bytes.len() && spaces < 3 && bytes[i + spaces] == b' ' {
@@ -482,15 +621,25 @@ fn parse_blockquote_prefix(line: &str) -> (usize, usize) {
             break;
         }
     }
-    (depth.max(1), i)
+    if depth == 0 {
+        (0, 0, 0)
+    } else {
+        (container_indent, depth, i)
+    }
 }
 
-fn parse_fence_open(line: &str) -> Option<(u8, usize, String)> {
-    let trimmed = line.trim_start();
-    let lead_spaces = line.len() - trimmed.len();
-    if lead_spaces > 3 {
-        return None;
-    }
+/// Parse an opening fenced code block line (` ```lang ` or `~~~lang`), allowing:
+/// - Arbitrary leading list indentation (4, 6, 8+ spaces or tabs)
+/// - Optional leading blockquote `>` prefixes (e.g. `> ```bash`, `> > ```rust`, `    > ```bash`)
+/// Returns `(container_indent_cols, quote_depth, fence_char, fence_len, language)`.
+fn parse_fence_open_nested(line: &str) -> Option<(usize, usize, u8, usize, String)> {
+    let (container_indent, quote_depth, rest_start) = if line.trim_start().starts_with('>') {
+        parse_blockquote_prefix(line)
+    } else {
+        let (cols, bytes) = leading_indent_cols(line);
+        (cols, 0, bytes)
+    };
+    let trimmed = line[rest_start..].trim_start();
     let b = *trimmed.as_bytes().first()?;
     if b != b'`' && b != b'~' {
         return None;
@@ -504,7 +653,7 @@ fn parse_fence_open(line: &str) -> Option<(u8, usize, String)> {
         return None;
     }
     let lang = rest.split_whitespace().next().unwrap_or("").to_string();
-    Some((b, count, lang))
+    Some((container_indent, quote_depth, b, count, lang))
 }
 
 /// Returns `(heading_level, marker_byte_len, visible_content_byte_len)`.
@@ -1598,6 +1747,102 @@ mod tests {
             assert!(shares[0] < shares[2]);
             let cell_spans = parse_inline_spans(&rows[0][2].text);
             assert!(cell_spans.iter().any(|s| s.kind == InlineKind::LineBreak));
+        }
+    }
+
+    #[test]
+    fn parses_indented_code_block_and_continuation_paragraph_inside_list() {
+        let doc = "\
+1. 先停止实例 A。优先尝试优雅停止：
+
+    ```bash
+    oci compute instance action \\
+      --instance-id \"$INSTANCE_ID\" \\
+      --action SOFTSTOP \\
+      --wait-for-state STOPPED
+    ```
+
+    确认实例为 `STOPPED` 后，重新查询引导卷附件，并记录附件对象的 `id` 与当前新引导卷 ID。
+";
+        let blocks = parse_blocks(doc);
+        assert!(matches!(blocks[0].kind, BlockKind::ListItem { kind: ListKind::Ordered, .. }));
+
+        let code_block = blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::CodeBlock { .. }))
+            .expect("indented fenced code block inside list item must parse as CodeBlock");
+        assert_eq!(code_block.indent, 4);
+        if let BlockKind::CodeBlock { language, code_range, quote_depth } = &code_block.kind {
+            assert_eq!(language, "bash");
+            assert_eq!(*quote_depth, 0);
+            let dedented = dedent_code_block(&doc[code_range.clone()], code_block.indent, *quote_depth);
+            assert!(dedented.starts_with("oci compute instance action \\"));
+            assert!(dedented.contains("\n  --instance-id \"$INSTANCE_ID\" \\"));
+            assert!(dedented.ends_with("--wait-for-state STOPPED"));
+        }
+
+        let cont_para = blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Paragraph) && doc[b.range.clone()].contains("STOPPED"))
+            .expect("continuation paragraph should parse cleanly");
+        assert_eq!(cont_para.indent, 4);
+    }
+
+    #[test]
+    fn parses_deeply_nested_code_blocks_in_lists_and_blockquotes() {
+        let doc = "\
+- 外层列表
+  1. 二层列表
+
+        ```python
+        def greet():
+            return \"hi\"
+        ```
+
+    > 列表里的引用
+    > > 列表里的二层引用
+
+> 引用中的代码块：
+>
+> ```bash
+> echo \"hello\"
+> ```
+";
+        let blocks = parse_blocks(doc);
+        let code_blocks: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::CodeBlock { .. }))
+            .collect();
+        assert_eq!(code_blocks.len(), 2);
+
+        // 1. 8-space nested python code block inside 2-level list
+        assert_eq!(code_blocks[0].indent, 8);
+        if let BlockKind::CodeBlock { language, code_range, quote_depth } = &code_blocks[0].kind {
+            assert_eq!(language, "python");
+            assert_eq!(*quote_depth, 0);
+            let dedented = dedent_code_block(&doc[code_range.clone()], code_blocks[0].indent, *quote_depth);
+            assert_eq!(dedented, "def greet():\n    return \"hi\"");
+        }
+
+        // 2. Blockquote nested inside list item
+        let list_quote = blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Blockquote { .. }) && b.indent == 4)
+            .expect("indented blockquote inside list should preserve indent = 4");
+        if let BlockKind::Blockquote { lines } = &list_quote.kind {
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0].depth, 1);
+            assert_eq!(&doc[lines[0].content_range.clone()], "列表里的引用");
+            assert_eq!(lines[1].depth, 2);
+            assert_eq!(&doc[lines[1].content_range.clone()], "列表里的二层引用");
+        }
+
+        // 3. Fenced code block inside blockquote
+        if let BlockKind::CodeBlock { language, code_range, quote_depth } = &code_blocks[1].kind {
+            assert_eq!(language, "bash");
+            assert_eq!(*quote_depth, 1);
+            let dedented = dedent_code_block(&doc[code_range.clone()], code_blocks[1].indent, *quote_depth);
+            assert_eq!(dedented, "echo \"hello\"");
         }
     }
 }

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\..\target\x86_64-pc-windows-msvc\release\typorr.exe"
@@ -8,7 +8,7 @@
   #define OutputDir "..\..\dist"
 #endif
 #ifndef OutputName
-  #define OutputName "Typorr-v1.2.0-windows-x86_64-setup"
+  #define OutputName "Typorr-v1.2.1-windows-x86_64-setup"
 #endif
 
 [Setup]

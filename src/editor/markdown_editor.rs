@@ -24,7 +24,7 @@ use crate::i18n::t;
 use crate::markdown::highlight::{HighlightSpan, highlight_code, language_label};
 use crate::markdown::parser::{
     BlockKind, InlineKind, InlineSpan, ListKind, TableAlign, compute_table_column_shares,
-    line_slices, parse_inline_spans,
+    dedent_code_block, line_slices, parse_inline_spans, strip_indent_and_quote_prefix,
 };
 use crate::prefs::Preferences;
 use crate::theme::{Palette, TokenKind, with_alpha};
@@ -2963,8 +2963,27 @@ impl Render for MarkdownEditor {
                     }
 
                     BlockKind::Paragraph => {
+                        let nest_px = if block.indent >= 2 {
+                            (10.0 + block.indent as f32 * 5.5).min(180.0)
+                        } else {
+                            0.0
+                        };
+                        let prefix_strip = if block.indent >= 2 {
+                            strip_indent_and_quote_prefix(&text[block.range.clone()], block.indent, 0)
+                        } else {
+                            0
+                        };
+                        let vis_range = if prefix_strip > 0
+                            && !(block_active && cursor >= block.range.start && cursor < block.range.start + prefix_strip)
+                        {
+                            (block.range.start + prefix_strip)..block.range.end
+                        } else {
+                            block.range.clone()
+                        };
+                        let apply_indent_px = if vis_range.start > block.range.start { nest_px } else { 0.0 };
+
                         let (disp, runs, map, cur_idx) = if !block_active && can_cache_static_line {
-                            let cache_key = (block.range.start, block.range.end, 0);
+                            let cache_key = (vis_range.start, vis_range.end, 0);
                             let (d, r, m) = self
                                 .render_cache
                                 .lines
@@ -2972,7 +2991,7 @@ impl Render for MarkdownEditor {
                                 .or_insert_with(|| {
                                     let (d, r, m, _) = build_inline_line(
                                         text,
-                                        block.range.clone(),
+                                        vis_range.clone(),
                                         usize::MAX,
                                         &selection,
                                         &[],
@@ -2992,7 +3011,7 @@ impl Render for MarkdownEditor {
                         } else {
                             let (d, r, m, c) = build_inline_line(
                                 text,
-                                block.range.clone(),
+                                vis_range.clone(),
                                 cursor,
                                 &selection,
                                 &self.find_matches,
@@ -3011,6 +3030,7 @@ impl Render for MarkdownEditor {
                         content = content.child(
                             div()
                                 .w_full()
+                                .when(apply_indent_px > 0.0, |d| d.pl(px(apply_indent_px)))
                                 .mb(px(10.0))
                                 .text_size(px(f))
                                 .line_height(px(line_h))
@@ -3018,7 +3038,7 @@ impl Render for MarkdownEditor {
                                     disp,
                                     runs,
                                     map,
-                                    block.range.clone(),
+                                    vis_range,
                                     cur_idx,
                                     p.primary,
                                     show_caret,
@@ -3035,8 +3055,14 @@ impl Render for MarkdownEditor {
                         } else {
                             p.muted_foreground
                         };
+                        let q_nest_px = if block.indent >= 2 {
+                            (10.0 + block.indent as f32 * 5.5).min(180.0)
+                        } else {
+                            0.0
+                        };
                         let mut q_box = div()
                             .w_full()
+                            .when(q_nest_px > 0.0, |d| d.ml(px(q_nest_px)))
                             .my(px(8.0))
                             .pl(px(16.0))
                             .border_l(px(3.0))
@@ -3275,12 +3301,13 @@ impl Render for MarkdownEditor {
                         );
                     }
 
-                    BlockKind::CodeBlock { language, code_range } => {
+                    BlockKind::CodeBlock { language, code_range, quote_depth } => {
                         let code_slice = &text[code_range.clone()];
                         let code_f = (f - 2.0).max(12.0);
                         let code_lh = (f * 1.5).round();
                         let lang_badge = language_label(language);
                         let is_copied = self.copied_code_block == Some(block_idx);
+                        let dedented_code = dedent_code_block(code_slice, block.indent, *quote_depth);
 
                         let mut code_lines_box = div()
                             .w_full()
@@ -3288,16 +3315,38 @@ impl Render for MarkdownEditor {
                             .pr(px(30.0))
                             .flex()
                             .flex_col();
-                        // Compute syntax highlights ONCE per document revision instead of every frame!
+                        // Compute syntax highlights ONCE per document revision on dedented code!
                         let all_spans = self
                             .render_cache
                             .code_highlights
                             .entry(block_idx)
-                            .or_insert_with(|| highlight_code(code_slice, language));
+                            .or_insert_with(|| highlight_code(&dedented_code, language));
                         let rel_lines = line_slices(code_slice);
+                        let mut dedent_offset = 0usize;
 
                         for rl in rel_lines {
-                            let abs_r = (code_range.start + rl.start)..(code_range.start + rl.end);
+                            let raw_line = &code_slice[rl.clone()];
+                            let strip = strip_indent_and_quote_prefix(
+                                raw_line,
+                                if *quote_depth > 0 { 0 } else { block.indent },
+                                *quote_depth,
+                            );
+                            let dedent_len = raw_line.len().saturating_sub(strip);
+                            let dedent_start = dedent_offset;
+                            let dedent_end = dedent_start + dedent_len;
+                            dedent_offset = dedent_end + 1;
+
+                            let raw_abs_start = code_range.start + rl.start;
+                            let raw_abs_end = code_range.start + rl.end;
+                            let cursor_in_prefix = block_active
+                                && cursor >= raw_abs_start
+                                && cursor < raw_abs_start + strip;
+                            let (abs_r, hl_shift) = if cursor_in_prefix {
+                                (raw_abs_start..raw_abs_end, strip)
+                            } else {
+                                ((raw_abs_start + strip)..raw_abs_end, 0)
+                            };
+
                             let (disp, runs, map, cur_idx) = if !block_active && can_cache_static_line {
                                 let cache_key = (abs_r.start, abs_r.end, 10);
                                 let (d, r, m) = self
@@ -3307,10 +3356,10 @@ impl Render for MarkdownEditor {
                                     .or_insert_with(|| {
                                         let line_hl: Vec<_> = all_spans
                                             .iter()
-                                            .filter(|sp| sp.range.end > rl.start && sp.range.start < rl.end)
+                                            .filter(|sp| sp.range.end > dedent_start && sp.range.start < dedent_end)
                                             .map(|sp| {
-                                                let s = sp.range.start.saturating_sub(rl.start);
-                                                let e = sp.range.end.min(rl.end) - rl.start;
+                                                let s = sp.range.start.saturating_sub(dedent_start) + hl_shift;
+                                                let e = sp.range.end.min(dedent_end) - dedent_start + hl_shift;
                                                 let style = if sp.kind == TokenKind::Comment {
                                                     FontStyle::Italic
                                                 } else {
@@ -3338,10 +3387,10 @@ impl Render for MarkdownEditor {
                             } else {
                                 let line_hl: Vec<_> = all_spans
                                     .iter()
-                                    .filter(|sp| sp.range.end > rl.start && sp.range.start < rl.end)
+                                    .filter(|sp| sp.range.end > dedent_start && sp.range.start < dedent_end)
                                     .map(|sp| {
-                                        let s = sp.range.start.saturating_sub(rl.start);
-                                        let e = sp.range.end.min(rl.end) - rl.start;
+                                        let s = sp.range.start.saturating_sub(dedent_start) + hl_shift;
+                                        let e = sp.range.end.min(dedent_end) - dedent_start + hl_shift;
                                         let style = if sp.kind == TokenKind::Comment {
                                             FontStyle::Italic
                                         } else {
@@ -3386,66 +3435,89 @@ impl Render for MarkdownEditor {
                             );
                         }
 
-                        let copy_code = code_slice.to_string();
+                        let copy_code = dedented_code;
                         let code_group: SharedString = format!("code-block-{block_idx}").into();
-                        content = content.child(
+                        let code_nest_px = if block.indent >= 2 {
+                            (10.0 + block.indent as f32 * 5.5).min(180.0)
+                        } else {
+                            0.0
+                        };
+                        let code_card = div()
+                            .group(code_group.clone())
+                            .relative()
+                            .w_full()
+                            .overflow_hidden()
+                            .my(px(if *quote_depth > 0 { 4.0 } else { 12.0 }))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(p.muted)
+                            .child(code_lines_box)
+                            // Top-right hover Copy button (exact TypeDown behavior)
+                            .child(
+                                div()
+                                    .id(("code-copy", block_idx))
+                                    .absolute()
+                                    .top(px(8.0))
+                                    .right(px(8.0))
+                                    .size(px(26.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.0))
+                                    .bg(with_alpha(p.muted, 0.92))
+                                    .cursor_pointer()
+                                    .opacity(if is_copied || block_active { 1.0 } else { 0.0 })
+                                    .group_hover(code_group.clone(), |s| s.opacity(1.0))
+                                    .hover(|s| s.bg(p.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_code_block(block_idx, copy_code.clone(), cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if is_copied { Icon::Check.path() } else { Icon::Copy.path() })
+                                            .size(px(14.0))
+                                            .text_color(if is_copied { p.foreground } else { p.muted_foreground }),
+                                    ),
+                            )
+                            // Bottom-right quiet language pill (visible when caret is in block or on hover)
+                            .when(!lang_badge.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(6.0))
+                                        .right(px(10.0))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted_foreground)
+                                        .opacity(if block_active { 0.9 } else { 0.0 })
+                                        .group_hover(code_group.clone(), |s| s.opacity(0.8))
+                                        .child(lang_badge),
+                                )
+                            });
+
+                        let wrapped_code = if *quote_depth > 0 {
                             div()
-                                .group(code_group.clone())
-                                .relative()
                                 .w_full()
-                                .overflow_hidden()
-                                .my(px(12.0))
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(p.muted)
-                                .child(code_lines_box)
-                                // Top-right hover Copy button (exact TypeDown behavior)
+                                .when(code_nest_px > 0.0, |d| d.pl(px(code_nest_px)))
+                                .my(px(6.0))
                                 .child(
                                     div()
-                                        .id(("code-copy", block_idx))
-                                        .absolute()
-                                        .top(px(8.0))
-                                        .right(px(8.0))
-                                        .size(px(26.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(6.0))
-                                        .bg(with_alpha(p.muted, 0.92))
-                                        .cursor_pointer()
-                                        .opacity(if is_copied || block_active { 1.0 } else { 0.0 })
-                                        .group_hover(code_group.clone(), |s| s.opacity(1.0))
-                                        .hover(|s| s.bg(p.accent))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_code_block(block_idx, copy_code.clone(), cx);
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(if is_copied { Icon::Check.path() } else { Icon::Copy.path() })
-                                                .size(px(14.0))
-                                                .text_color(if is_copied { p.foreground } else { p.muted_foreground }),
-                                        ),
+                                        .w_full()
+                                        .pl(px(16.0))
+                                        .border_l(px(3.0))
+                                        .border_color(p.quote_border())
+                                        .child(code_card),
                                 )
-                                // Bottom-right quiet language pill (visible when caret is in block or on hover)
-                                .when(!lang_badge.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(6.0))
-                                            .right(px(10.0))
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .text_size(px(11.0))
-                                            .text_color(p.muted_foreground)
-                                            .opacity(if block_active { 0.9 } else { 0.0 })
-                                            .group_hover(code_group.clone(), |s| s.opacity(0.8))
-                                            .child(lang_badge),
-                                    )
-                                }),
-                        );
+                        } else if code_nest_px > 0.0 {
+                            div().w_full().pl(px(code_nest_px)).child(code_card)
+                        } else {
+                            code_card
+                        };
+                        content = content.child(wrapped_code);
                     }
 
                     BlockKind::MathBlock { body_range } => {

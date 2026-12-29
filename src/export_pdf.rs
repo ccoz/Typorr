@@ -17,7 +17,8 @@ use crate::markdown::highlight::{highlight_code, language_label};
 use crate::markdown::index::DocumentIndex;
 use crate::markdown::parser::{
     BlockKind, InlineKind, InlineSpan, ListKind, TableAlign, TableCell,
-    compute_table_column_shares, line_slices, parse_inline_spans, parse_blocks,
+    compute_table_column_shares, dedent_code_block, line_slices, parse_blocks, parse_inline_spans,
+    strip_indent_and_quote_prefix,
 };
 use crate::prefs::Preferences;
 use crate::theme::TokenKind;
@@ -1134,14 +1135,25 @@ impl PdfDocBuilder {
                 }
 
                 BlockKind::Paragraph => {
+                    let indent_pt = if block.indent >= 2 {
+                        (8.0 + block.indent as f32 * 4.0).min(120.0)
+                    } else {
+                        0.0
+                    };
+                    let strip = if block.indent >= 2 {
+                        strip_indent_and_quote_prefix(&text[block.range.clone()], block.indent, 0)
+                    } else {
+                        0
+                    };
+                    let vis_slice = &text[(block.range.start + strip)..block.range.end];
                     let mut spans = Vec::new();
-                    self.emit_inline_spans(&text[block.range.clone()], base_sz, false, false, INK, &mut spans);
-                    let wrapped = self.wrap_spans(&spans, CONTENT_W);
+                    self.emit_inline_spans(vis_slice, base_sz, false, false, INK, &mut spans);
+                    let wrapped = self.wrap_spans(&spans, (CONTENT_W - indent_pt).max(80.0));
                     let lh = base_sz * line_mult;
                     for wl in &wrapped {
                         self.ensure_space(lh);
                         let baseline = self.cursor_y - wl.max_size * 0.85;
-                        self.paint_wrapped_line(wl, MARGIN_X, baseline);
+                        self.paint_wrapped_line(wl, MARGIN_X + indent_pt, baseline);
                         self.cursor_y -= lh;
                     }
                     self.cursor_y -= base_sz * 0.55;
@@ -1287,13 +1299,22 @@ impl PdfDocBuilder {
                     self.cursor_y -= 2.5;
                 }
 
-                BlockKind::CodeBlock { language: lang, code_range } => {
+                BlockKind::CodeBlock { language: lang, code_range, quote_depth } => {
                     let code_sz = (base_sz * 0.86).max(8.5);
                     let lh = code_sz * 1.42;
                     let pad_x = 12.0;
                     let pad_y = 9.0;
-                    let code_slice = &text[code_range.clone()];
-                    let all_hl = highlight_code(lang, code_slice);
+                    let indent_pt = if block.indent >= 2 {
+                        (8.0 + block.indent as f32 * 4.0).min(120.0)
+                    } else {
+                        0.0
+                    };
+                    let quote_pad = if *quote_depth > 0 { 12.0 } else { 0.0 };
+                    let box_x = MARGIN_X + indent_pt + quote_pad;
+                    let box_w = (CONTENT_W - indent_pt - quote_pad).max(120.0);
+                    let dedented = dedent_code_block(&text[code_range.clone()], block.indent, *quote_depth);
+                    let code_slice = dedented.as_str();
+                    let all_hl = highlight_code(code_slice, lang);
                     let rel_lines = line_slices(code_slice);
 
                     let mut wrapped_code: Vec<WrappedLine> = Vec::new();
@@ -1359,7 +1380,7 @@ impl PdfDocBuilder {
                                 link_url: None,
                             });
                         }
-                        let wl = self.wrap_spans(&spans, CONTENT_W - pad_x * 2.0);
+                        let wl = self.wrap_spans(&spans, box_w - pad_x * 2.0);
                         wrapped_code.extend(wl);
                     }
                     if wrapped_code.is_empty() {
@@ -1384,7 +1405,10 @@ impl PdfDocBuilder {
                         let top_y = self.cursor_y;
                         let bot_y = top_y - box_h;
 
-                        self.draw_rect(MARGIN_X, bot_y, CONTENT_W, box_h, CODE_BG, Some((CODE_BORDER, 0.5)));
+                        if *quote_depth > 0 {
+                            self.draw_rect(MARGIN_X + indent_pt, bot_y, 2.6, box_h, QUOTE_BAR, None);
+                        }
+                        self.draw_rect(box_x, bot_y, box_w, box_h, CODE_BG, Some((CODE_BORDER, 0.5)));
 
                         let mut y = top_y - pad_y;
                         if chunk_header > 0.0 {
@@ -1401,14 +1425,14 @@ impl PdfDocBuilder {
                                 strike: false,
                                 link_url: None,
                             }];
-                            let lw = self.wrap_spans(&l_spans, CONTENT_W - pad_x * 2.0);
+                            let lw = self.wrap_spans(&l_spans, box_w - pad_x * 2.0);
                             if let Some(first) = lw.first() {
-                                self.paint_wrapped_line(first, MARGIN_X + pad_x, y - 7.5);
+                                self.paint_wrapped_line(first, box_x + pad_x, y - 7.5);
                             }
                             self.draw_line(
-                                MARGIN_X,
+                                box_x,
                                 y - 13.0,
-                                MARGIN_X + CONTENT_W,
+                                box_x + box_w,
                                 y - 13.0,
                                 CODE_BORDER,
                                 0.4,
@@ -1417,7 +1441,7 @@ impl PdfDocBuilder {
                         }
 
                         for wl in &wrapped_code[idx..end] {
-                            self.paint_wrapped_line(wl, MARGIN_X + pad_x, y - code_sz * 0.85);
+                            self.paint_wrapped_line(wl, box_x + pad_x, y - code_sz * 0.85);
                             y -= lh;
                         }
                         self.cursor_y = bot_y;
